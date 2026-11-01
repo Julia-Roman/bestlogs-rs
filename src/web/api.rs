@@ -107,16 +107,8 @@ fn with_source(mut response: Response, source: &impl serde::Serialize) -> Respon
     response
 }
 
-pub async fn health(State(state): State<Arc<AppState>>, headers: HeaderMap, uri: Uri) -> Response {
+pub async fn health(State(state): State<Arc<AppState>>) -> Response {
     let start = std::time::Instant::now();
-    spawn_stats(
-        state.clone(),
-        &headers,
-        &request_url(&uri),
-        "health",
-        json!({}),
-    );
-
     let (count, down) = state.caches.stats();
     let channel_count = state.caches.unique_channels.len();
     let instances: HashMap<String, usize> = state
@@ -400,18 +392,12 @@ pub async fn recent_messages(
     with_source(response, &source)
 }
 
-pub async fn mirror(State(state): State<Arc<AppState>>, headers: HeaderMap, uri: Uri) -> Response {
+/// Sends no analytics event: Chatterino-style clients hit this for every log
+/// page they load, which made it ~80% of the Umami database.
+pub async fn mirror(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let raw_url = request_url(&uri);
     let channel = extract_value(&raw_url, &CHANNEL_LINK_REGEX);
     let user = extract_value(&raw_url, &USER_LINK_REGEX);
-
-    spawn_stats(
-        state.clone(),
-        &headers,
-        &raw_url,
-        "mirror",
-        lookup_stats(channel.as_deref().unwrap_or_default(), user.as_deref()),
-    );
 
     let Some(channel) = channel else {
         return text_status(StatusCode::NOT_FOUND, "Invalid channel or channel ID");

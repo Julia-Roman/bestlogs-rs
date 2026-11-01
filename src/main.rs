@@ -15,6 +15,12 @@ use tracing_subscriber::EnvFilter;
 use crate::config::Config;
 use crate::state::AppState;
 
+// glibc malloc spreads the request fan-out's churn over up to 8 arenas per
+// core and rarely hands freed memory back, so production sat at ~8 GB for
+// ~1 GB of live data.
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()

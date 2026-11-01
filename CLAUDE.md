@@ -94,8 +94,7 @@ commit) before `nix build`/`nix flake check` will pick them up.
   - `instance_channels`/`unique_channels` (`DashMap`): each justlog/rustlog instance's channel list, refreshed by
     `reload.rs`'s background loops (full reload hourly, down-instances-only recheck every minute — an instance
     with an empty channel list is considered down and excluded from `alive_instances()`). The values are
-    `logs::channels::InstanceChannels`, not bare `Vec<Channel>`: the lists are enormous (~1.6M entries across
-    the configured instances, one instance alone carrying ~1M) and every lookup membership-tests *every* alive
+    `logs::channels::InstanceChannels`, not bare `Vec<Channel>`: the lists are enormous and every lookup membership-tests *every* alive
     instance, so it answers `contains()` by binary search — the vector is kept sorted by login (the common
     lookup), with a sorted `u32` index alongside it for `id:`-style references. `/instances` therefore
     serializes channels in login order rather than the instance's own; nothing depends on that ordering.

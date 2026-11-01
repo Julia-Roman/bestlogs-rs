@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use axum::Json;
@@ -65,9 +66,9 @@ impl<V: Serialize> Serialize for MapEntries<'_, V> {
 }
 
 /// The same, as a JSON array of just the values.
-struct MapValues<'a, V>(&'a DashMap<String, V>);
+struct MapValues<'a, K, V>(&'a DashMap<K, V>);
 
-impl<V: Serialize> Serialize for MapValues<'_, V> {
+impl<K: Eq + Hash, V: Serialize> Serialize for MapValues<'_, K, V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for entry in self.0.iter() {
@@ -92,7 +93,7 @@ struct InstancesBody<'a> {
 
 #[derive(Serialize)]
 struct ChannelsBody<'a> {
-    channels: MapValues<'a, crate::logs::Channel>,
+    channels: MapValues<'a, Arc<str>, crate::logs::Channel>,
     #[serde(rename = "instancesStats")]
     instances_stats: InstancesStats,
 }

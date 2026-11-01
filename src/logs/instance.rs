@@ -534,8 +534,8 @@ pub async fn get_instance(
         async {
             match known {
                 Some(c) => Some(RequestPersonInfo {
-                    login: c.name,
-                    id: c.user_id,
+                    login: c.name.to_string(),
+                    id: c.user_id.to_string(),
                     banned: false,
                 }),
                 None => crate::twitch::get_info(state, channel)
@@ -685,11 +685,12 @@ pub async fn get_instance(
         && info.banned
         && !channel_ranked.is_empty()
     {
+        let user_id: std::sync::Arc<str> = info.id.as_str().into();
         state.caches.unique_channels.insert(
-            info.id.clone(),
+            user_id.clone(),
             crate::logs::Channel {
-                name: info.login.clone(),
-                user_id: info.id.clone(),
+                name: info.login.as_str().into(),
+                user_id,
             },
         );
     }

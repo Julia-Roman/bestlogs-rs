@@ -48,17 +48,17 @@ impl InstanceChannels {
     /// a numeric login.
     pub fn contains(&self, value: &str) -> bool {
         self.channels
-            .binary_search_by(|c| c.name.as_str().cmp(value))
+            .binary_search_by(|c| c.name.as_ref().cmp(value))
             .is_ok()
             || self
                 .by_id
-                .binary_search_by(|&i| self.channels[i as usize].user_id.as_str().cmp(value))
+                .binary_search_by(|&i| self.channels[i as usize].user_id.as_ref().cmp(value))
                 .is_ok()
     }
 
     pub fn find_login(&self, login: &str) -> Option<&Channel> {
         self.channels
-            .binary_search_by(|c| c.name.as_str().cmp(login))
+            .binary_search_by(|c| c.name.as_ref().cmp(login))
             .ok()
             .map(|i| &self.channels[i])
     }

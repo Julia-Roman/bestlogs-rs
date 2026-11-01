@@ -482,8 +482,8 @@ async fn main() {
             .enumerate()
             .filter(|(id, _)| hash(&[key], *id as u64) % 100 < PRESENCE)
             .map(|(id, name)| Channel {
-                name: name.clone(),
-                user_id: (1_000_000 + id).to_string(),
+                name: name.as_str().into(),
+                user_id: (1_000_000 + id).to_string().into(),
             })
             .collect();
         state

@@ -85,7 +85,7 @@ pub struct Caches {
     /// considered down (matches the original's `instanceChannels`).
     pub instance_channels: DashMap<String, InstanceChannels>,
     /// All channels seen across every instance, keyed by Twitch user id.
-    pub unique_channels: DashMap<String, Channel>,
+    pub unique_channels: DashMap<Arc<str>, Channel>,
     /// `unique_channels` arranged for login search, rebuilt by `reload.rs`
     /// once a refresh has finished. Read as a cheap `Arc` clone, so a
     /// rebuild never blocks a search beyond the swap itself; a channel

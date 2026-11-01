@@ -6,14 +6,21 @@ pub mod namehistory;
 pub mod recent_messages;
 pub mod search;
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// A channel entry as returned by a justlog/rustlog instance's `/channels`.
+///
+/// The strings are `Arc`s so every instance listing a channel, and
+/// `unique_channels`, can point at one copy (`reload.rs` interns them): one
+/// instance lists nearly every known channel, so owned strings kept the whole
+/// channel set in memory twice.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Channel {
-    pub name: String,
+    pub name: Arc<str>,
     #[serde(rename = "userID")]
-    pub user_id: String,
+    pub user_id: Arc<str>,
 }
 
 /// One entry of an instance's `/list` `availableLogs` array: a day (channel

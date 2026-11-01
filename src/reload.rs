@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use serde::Deserialize;
 use tracing::{error, info};
 
@@ -77,12 +79,9 @@ pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool) {
 
     for (key, outcome) in results {
         match outcome {
-            Ok(channels) => {
-                for channel in &channels {
-                    state
-                        .caches
-                        .unique_channels
-                        .insert(channel.user_id.clone(), channel.clone());
+            Ok(mut channels) => {
+                for channel in &mut channels {
+                    intern(&state.caches.unique_channels, channel);
                 }
                 if !only_error {
                     info!("[{key}] Loaded {} channels", channels.len());
@@ -135,6 +134,23 @@ pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool) {
             working,
             state.caches.instance_channels.len()
         );
+    }
+}
+
+/// Points `channel` at the strings `unique` already holds for it, so every
+/// instance listing a channel shares one copy, or records it there when it is
+/// new or has been renamed.
+fn intern(unique: &DashMap<Arc<str>, Channel>, channel: &mut Channel) {
+    match unique.entry(channel.user_id.clone()) {
+        Entry::Occupied(entry) if entry.get().name == channel.name => {
+            *channel = entry.get().clone();
+        }
+        Entry::Occupied(mut entry) => {
+            entry.insert(channel.clone());
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(channel.clone());
+        }
     }
 }
 

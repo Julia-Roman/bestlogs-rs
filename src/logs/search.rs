@@ -220,8 +220,8 @@ impl SearchIndex {
         let id_start = self.id_offsets[index] as usize;
         let id_end = self.id_offsets[index + 1] as usize;
         Channel {
-            name: self.login_str(index).to_string(),
-            user_id: self.ids[id_start..id_end].to_string(),
+            name: self.login_str(index).into(),
+            user_id: self.ids[id_start..id_end].into(),
         }
     }
 

@@ -37,3 +37,9 @@ tower-http = { version = "0.7.1", features = ["compression-full", "cors", "trace
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 urlencoding = "2.1.3"
+
+# jemalloc's configure probes compile with -Werror, and at -O0 Nix's fortify
+# hardening warns ("_FORTIFY_SOURCE requires compiling with optimization"),
+# which fails the dev build inside `nix develop`.
+[profile.dev.package.tikv-jemalloc-sys]
+opt-level = 1

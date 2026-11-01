@@ -42,8 +42,8 @@ fn text_status(status: StatusCode, body: impl Into<String>) -> Response {
 
 /// Serializes a `DashMap` in place, as a JSON object.
 ///
-/// `/instances` and `/channels` return every channel known to every instance
-/// — a few hundred thousand entries. Collecting them into an owned map and
+/// `/instances` and `/channels` return every channel known to every instance.
+/// Collecting them into an owned map and
 /// handing that to `json!` made two further full copies before the serializer
 /// ever saw the data: a deep clone of every `Channel`, then a
 /// `serde_json::Value` tree several times larger again, both live at once and

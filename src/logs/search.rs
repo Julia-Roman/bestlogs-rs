@@ -157,9 +157,9 @@ impl<'a> Matcher<'a> {
 /// The channel set arranged for fuzzy login search.
 ///
 /// Logins and user ids live in two flat buffers with `u32` offsets rather
-/// than as a `Vec<Channel>`: at ~1M unique channels a vector of two `String`s
-/// each costs well over 100 MB in struct and allocator overhead alone, while
-/// this is ~35 MB total and scans as contiguous memory.
+/// than as a `Vec<Channel>`, which would pay struct and allocator overhead
+/// for two strings per channel that outweighs the strings themselves; this
+/// also scans as contiguous memory.
 ///
 /// Entries are sorted by login, which gives exact and prefix matches a
 /// binary search and — because sorted position *is* alphabetical order —
@@ -337,8 +337,8 @@ impl SearchIndex {
 
             // The rejection test runs over fixed-size blocks with the result
             // OR-ed together, which keeps it branch-free and lets the
-            // compiler vectorize it. For a typical query this is ~1M entries
-            // of pure rejection, and leaving the test at the top of the main
+            // compiler vectorize it. For a typical query nearly every entry
+            // is a rejection, and leaving the test at the top of the main
             // loop body instead — where it can't vectorize — costs ~2x.
             for (block, chunk) in words.chunks(BLOCK).enumerate() {
                 let mut hit = false;
@@ -401,8 +401,7 @@ impl SearchIndex {
 ///
 /// Entries are copied into the flat buffers as they arrive, so a caller
 /// iterating a `DashMap` can feed borrowed strings one at a time — it never
-/// has to materialize an owned copy of the whole channel set first, which at
-/// ~1M channels is a >100 MB transient allocation.
+/// has to materialize an owned copy of the whole channel set first.
 pub struct SearchIndexBuilder {
     logins: String,
     login_offsets: Vec<u32>,
@@ -458,8 +457,8 @@ impl SearchIndexBuilder {
         };
 
         // Sorting on the login's first 8 bytes packed into an integer,
-        // with the string compare only as a tie-break, keeps ~1M
-        // comparisons from each chasing two offsets into the login buffer.
+        // with the string compare only as a tie-break, keeps most
+        // comparisons from chasing two offsets into the login buffer.
         // Zero padding is correct: it sorts a shorter login before any
         // longer one sharing its prefix, which is the string order.
         let mut order: Vec<(u64, u32)> = (0..count as u32)

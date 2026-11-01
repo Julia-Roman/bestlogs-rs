@@ -6,9 +6,8 @@ use super::Channel;
 /// search instead of a scan.
 ///
 /// `get_instance` probes every alive instance on every lookup, and the lists
-/// are enormous (one instance alone carries ~1M channels, ~1.6M across the
-/// configured set), so an O(n) membership test costs ~1.6M string
-/// comparisons per request.
+/// are enormous, so an O(n) membership test costs a string comparison per
+/// listed channel on every request.
 ///
 /// `channels` is held sorted by login, which is what the overwhelming
 /// majority of lookups search by — that path is a direct binary search with

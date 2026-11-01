@@ -417,8 +417,8 @@ async fn cached_status(
 async fn get_logs(state: Arc<AppState>, key: String, lookup: Arc<Lookup>) -> GetLogsOutcome {
     // A binary search against the live map entry rather than a scan of it
     // (let alone a cloned-out `Vec`). Every alive instance is probed on
-    // every lookup and the lists total ~1.6M channels, so a linear
-    // membership test made each request do ~1.6M string comparisons before
+    // every lookup and the lists are enormous, so a linear membership test
+    // made each request do a string comparison per listed channel before
     // it could touch the network. The guard is dropped before the first
     // `.await` below, so it can't hold a shard lock against `reload`'s
     // writes. See `logs/channels.rs` for how the entry is ordered.

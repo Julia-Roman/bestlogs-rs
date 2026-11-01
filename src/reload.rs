@@ -106,8 +106,8 @@ pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool) {
 
     // A recheck that brought an instance back adds channels too, so the
     // index is rebuilt for those as well rather than staying an hour stale.
-    // Sorting ~1M channels is a few hundred milliseconds of straight CPU, so
-    // it goes on a blocking thread rather than stalling a request worker.
+    // Sorting the whole channel set is long enough to stall a request
+    // worker, so it goes on a blocking thread.
     if !only_error || working > 0 {
         let index = {
             let state = state.clone();

@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::logs::health::Permit;
 use crate::logs::{AvailableLogDate, Elapsed, instance::get_instance};
@@ -16,6 +16,12 @@ static NEWLINE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\r?\n").un
 
 const RECENT_MESSAGES_TIMEOUT: Duration = Duration::from_secs(5);
 const RUSTLOG_DAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a request that already has recent-messages lines keeps waiting
+/// for the logs to merge into them, measured from its start. Chatterino
+/// opens one request per joined channel, so a slow log instance must not be
+/// able to hold each of them for its full timeout; past this the response
+/// is recent-messages alone.
+const LOG_MERGE_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_BACKFILL_DAYS: usize = 7;
 const MAX_RETRIES: usize = 3;
 
@@ -103,30 +109,89 @@ async fn fetch_messages(
     }
 }
 
+fn tag<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let (tags, _) = line.strip_prefix('@')?.split_once(' ')?;
+    tags.split(';')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+}
+
+fn timestamp(line: &str) -> Option<i64> {
+    tag(line, "tmi-sent-ts")
+        .or_else(|| tag(line, "rm-received-ts"))
+        .and_then(|ts| ts.parse().ok())
+}
+
+/// Identifies the same event across recent-messages and rustlog. Lines
+/// without a message ID (CLEARCHAT, which both sources keep) fall back to
+/// their timestamp and target user: the text after the tags can't be
+/// compared, as the two sources format a CLEARCHAT's trailing parameter
+/// differently. `None` means the line can't be matched and is always kept.
+fn dedup_key(line: &str) -> Option<(&str, &str)> {
+    if let Some(id) = tag(line, "id") {
+        return Some((id, ""));
+    }
+    let sent = tag(line, "tmi-sent-ts")?;
+    Some((sent, tag(line, "target-user-id").unwrap_or("")))
+}
+
 /// Tags backfilled lines the way Chatterino expects historical replay
-/// messages to look, and drops anything already covered by recent-messages
-/// (`first_ts`). Port of the tail of `fetchRustlogs`.
-fn tag_historical(lines: Vec<String>, first_ts: Option<i64>) -> Vec<String> {
+/// messages to look. Port of the tail of `fetchRustlogs`.
+fn tag_historical(lines: Vec<String>) -> Vec<String> {
     lines
         .into_iter()
-        .filter_map(|message| {
+        .map(|message| {
             let mut message = message;
             if let Some(caps) = TMI_SENT_REGEX.captures(&message) {
                 let timestamp: i64 = caps[1].parse().unwrap_or(0);
-                if let Some(first_ts) = first_ts
-                    && timestamp >= first_ts
-                {
-                    return None;
-                }
                 let old = format!("tmi-sent-ts={timestamp};");
                 let new = format!("tmi-sent-ts={timestamp};rm-received-ts={timestamp};");
                 message = message.replacen(&old, &new, 1);
             }
             let mut chars = message.chars();
             chars.next();
-            Some(format!("@historical=1;{}", chars.as_str()))
+            format!("@historical=1;{}", chars.as_str())
         })
         .collect()
+}
+
+/// Union of the rustlog lines and the recent-messages ones, ordered by
+/// Twitch timestamp and cut to the newest `limit`. The two overlap rather
+/// than meet at a clean boundary: rustlog flushes in batches and so trails
+/// the live tail, while recent-messages can be missing stretches rustlog
+/// has. Where both hold a message the recent-messages copy is kept, since
+/// only it carries `rm-deleted=1`. Rustlog lines at or after `cutoff` are
+/// left out.
+fn merge(
+    mut logged: Vec<String>,
+    recent: Vec<String>,
+    limit: usize,
+    cutoff: Option<i64>,
+) -> Vec<String> {
+    {
+        let seen: HashSet<(&str, &str)> = recent.iter().filter_map(|m| dedup_key(m)).collect();
+        logged.retain(|m| {
+            if let Some(cutoff) = cutoff
+                && timestamp(m).is_some_and(|ts| ts >= cutoff)
+            {
+                return false;
+            }
+            dedup_key(m).is_none_or(|key| !seen.contains(&key))
+        });
+    }
+
+    let mut keyed: Vec<(i64, String)> = Vec::with_capacity(logged.len() + recent.len());
+    for source in [logged, recent] {
+        // A line with no timestamp of its own stays behind the one it followed.
+        let mut last = 0;
+        for message in source {
+            last = timestamp(&message).unwrap_or(last);
+            keyed.push((last, message));
+        }
+    }
+    keyed.sort_by_key(|(ts, _)| *ts);
+
+    let excess = keyed.len().saturating_sub(limit);
+    keyed.into_iter().skip(excess).map(|(_, m)| m).collect()
 }
 
 /// Port of `fetchRustlogs`: pulls one day's raw IRC log lines from a rustlog
@@ -137,7 +202,6 @@ async fn fetch_rustlog_day(
     channel_id: &str,
     date: &AvailableLogDate,
     limit: usize,
-    first_ts: Option<i64>,
 ) -> anyhow::Result<Vec<String>> {
     let day = date.day.as_deref().unwrap_or("1");
     let url = format!(
@@ -159,52 +223,37 @@ async fn fetch_rustlog_day(
     lines.pop();
     lines.reverse();
 
-    Ok(tag_historical(lines, first_ts))
+    Ok(tag_historical(lines))
 }
 
-/// Fetches up to `MAX_BACKFILL_DAYS` of `days` (newest first) from one
-/// instance, stopping once `limit` is reached counting the `recent` messages
-/// already in hand, and returns them oldest first. Only a failure on the
-/// newest day fails the instance; a later day that fails is skipped.
+/// Fetches the newest `limit` lines from one instance, walking up to
+/// `MAX_BACKFILL_DAYS` of `days` (newest first), and returns them oldest
+/// first. The result has to be contiguous, so a failed day ends the walk
+/// instead of being skipped; a failure on the newest day fails the instance.
 async fn fetch_backfill(
     state: &AppState,
     instance_link: &str,
     channel_id: &str,
     days: &[AvailableLogDate],
     limit: usize,
-    recent: usize,
-    first_ts: Option<i64>,
 ) -> anyhow::Result<Vec<String>> {
     let mut fetched: Vec<Vec<String>> = Vec::new();
-    let mut total = recent;
+    let mut total = 0usize;
 
     for (index, date) in days.iter().take(MAX_BACKFILL_DAYS).enumerate() {
         if total >= limit {
             break;
         }
-        match fetch_rustlog_day(
-            state,
-            instance_link,
-            channel_id,
-            date,
-            limit - total,
-            first_ts,
-        )
-        .await
-        {
+        match fetch_rustlog_day(state, instance_link, channel_id, date, limit - total).await {
             Ok(lines) => {
                 total += lines.len();
                 fetched.push(lines);
             }
             Err(err) if index == 0 => return Err(err),
-            Err(_) => {}
+            Err(_) => break,
         }
     }
 
-    // Assembled once into a buffer sized for the recent-messages tail too:
-    // prepending each day with `chain(..).collect()` reallocated and
-    // re-copied the whole accumulated list on every one of the (up to 7)
-    // iterations.
     let mut merged = Vec::with_capacity(total);
     for day in fetched.into_iter().rev() {
         merged.extend(day);
@@ -212,16 +261,14 @@ async fn fetch_backfill(
     Ok(merged)
 }
 
-/// Older history for `channel` from the best-ranked log instance (the first
+/// Logged history for `channel` from the best-ranked log instance (the first
 /// configured one whenever it has the channel), trying the next-ranked one
 /// when an instance fails, up to `MAX_RETRIES` failures. Returns the link of
 /// the instance it came from along with the lines, oldest first.
 async fn backfill(
     state: &Arc<AppState>,
     channel: &str,
-    recent: usize,
     limit: usize,
-    first_ts: Option<i64>,
 ) -> Option<(String, Vec<String>)> {
     let logs = get_instance(state, channel, None, false, false, None).await;
     let channel_id = logs.request.channel.as_ref().map_or("", |c| c.id.as_str());
@@ -241,11 +288,11 @@ async fn backfill(
         }
         let host = link.replace("https://", "");
         let days = &logs.logged_data.list;
-        match fetch_backfill(state, &link, channel_id, days, limit, recent, first_ts).await {
+        match fetch_backfill(state, &link, channel_id, days, limit).await {
             Ok(lines) => {
                 info!(
                     "[{host}] Channel: {channel} | 200 - {} messages",
-                    recent + lines.len()
+                    lines.len()
                 );
                 return Some((link, lines));
             }
@@ -263,26 +310,18 @@ async fn backfill(
     None
 }
 
-/// Port of `Utils.getRecentMessages`: queries recent-messages instances for
-/// live history, then (unless `rm_only=true`) backfills older messages from
-/// the best-ranked rustlog instance, day by day, up to `limit`/7 days.
-pub async fn get_recent_messages(
-    state: &Arc<AppState>,
-    channel: &str,
-    query: &HashMap<String, String>,
-) -> RecentMessagesResponse {
-    let start = Instant::now();
+struct RecentFetch {
+    messages: Vec<String>,
+    status_message: Option<String>,
+    error_code: Option<String>,
+    error: Option<String>,
+    status: u16,
+    instance: String,
+}
 
-    let limit: usize = query
-        .get("limit")
-        .and_then(|v| v.parse().ok())
-        .filter(|&n: &usize| n > 0)
-        .unwrap_or(1000)
-        .min(MAX_LIMIT);
-    let rm_only = query.get("rm_only").map(String::as_str) == Some("true");
-
-    let raw_query = serde_urlencoded::to_string(query).unwrap_or_default();
-
+/// Asks the configured recent-messages instances in order and returns the
+/// first one that has messages; when none does, the last one's error.
+async fn fetch_recent(state: &AppState, channel: &str, raw_query: &str) -> RecentFetch {
     let mut messages: Vec<String> = Vec::new();
     let mut status_message: Option<String> = None;
     let mut error_code: Option<String> = None;
@@ -291,7 +330,7 @@ pub async fn get_recent_messages(
     let mut rm_instance = String::new();
 
     for entry in state.config.recentmessages_instances.keys() {
-        let Some((status_code, body)) = fetch_messages(state, entry, channel, &raw_query).await
+        let Some((status_code, body)) = fetch_messages(state, entry, channel, raw_query).await
         else {
             error!("[{entry}] Channel: {channel} | Skipped, instance is unresponsive");
             continue;
@@ -330,26 +369,102 @@ pub async fn get_recent_messages(
         );
     }
 
+    RecentFetch {
+        messages,
+        status_message,
+        error_code,
+        error,
+        status,
+        instance: rm_instance,
+    }
+}
+
+/// Port of `Utils.getRecentMessages`: queries recent-messages instances for
+/// live history, then (unless `rm_only=true`) merges in the newest `limit`
+/// lines of the best-ranked rustlog instance, read day by day up to 7 days.
+pub async fn get_recent_messages(
+    state: &Arc<AppState>,
+    channel: &str,
+    query: &HashMap<String, String>,
+) -> RecentMessagesResponse {
+    let start = Instant::now();
+
+    let limit: usize = query
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .filter(|&n: &usize| n > 0)
+        .unwrap_or(1000)
+        .min(MAX_LIMIT);
+    let rm_only = query.get("rm_only").map(String::as_str) == Some("true");
+
+    let raw_query = serde_urlencoded::to_string(query).unwrap_or_default();
+
+    let logs = async {
+        if rm_only {
+            None
+        } else {
+            backfill(state, channel, limit).await
+        }
+    };
+    let recent = fetch_recent(state, channel, &raw_query);
+    tokio::pin!(logs, recent);
+
+    let mut early = None;
+    let recent = loop {
+        tokio::select! {
+            fetched = &mut recent => break fetched,
+            logged = &mut logs, if early.is_none() => early = Some(logged),
+        }
+    };
+    let logged = match early {
+        Some(logged) => logged,
+        // With nothing from recent-messages the logs are the whole answer.
+        None if recent.messages.is_empty() => logs.await,
+        None => {
+            let deadline = tokio::time::Instant::from_std(start + LOG_MERGE_DEADLINE);
+            match tokio::time::timeout_at(deadline, logs).await {
+                Ok(logged) => logged,
+                Err(_) => {
+                    warn!("[RecentMessages] Channel: {channel} | Logs missed the merge deadline");
+                    None
+                }
+            }
+        }
+    };
+
+    let RecentFetch {
+        mut messages,
+        status_message,
+        mut error_code,
+        mut error,
+        mut status,
+        instance: rm_instance,
+    } = recent;
+
     let mut instance = vec![rm_instance];
 
-    if !rm_only {
-        let first_ts: Option<i64> = messages
-            .first()
-            .and_then(|m| TMI_SENT_REGEX.captures(m))
-            .and_then(|c| c[1].parse().ok());
-
-        if let Some((link, mut merged)) =
-            backfill(state, channel, messages.len(), limit, first_ts).await
-        {
-            // Takes ownership of the recent-messages tail instead of
-            // cloning it; `merged` was sized for it.
-            merged.append(&mut messages);
-            messages = merged;
-            instance.push(link);
-            error_code = None;
-            error = None;
-            status = 200;
-        }
+    if let Some((link, logged)) = logged {
+        // These make recent-messages hide or rewrite lines that rustlog
+        // would hand straight back, so rustlog only extends the history
+        // behind what recent-messages returned.
+        let reshaped = [
+            "hide_moderation_messages",
+            "hide_moderated_messages",
+            "clearchat_to_notice",
+        ]
+        .iter()
+        .any(|flag| query.get(*flag).map(String::as_str) == Some("true"));
+        let first_ts = messages.iter().find_map(|m| timestamp(m));
+        let before = query.get("before").and_then(|v| v.parse::<i64>().ok());
+        let cutoff = match (before, first_ts.filter(|_| reshaped)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        messages = merge(logged, std::mem::take(&mut messages), limit, cutoff);
+        instance.push(link);
+        error_code = None;
+        error = None;
+        status = 200;
     }
 
     let mut request = json!({ "channel": channel, "limit": limit });

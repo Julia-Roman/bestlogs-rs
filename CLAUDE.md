@@ -129,8 +129,11 @@ commit) before `nix build`/`nix flake check` will pick them up.
   incoming URL, ranks via `get_instance`, rewrites the path to use resolved Twitch IDs, and proxies the request
   through.
 - `logs/recent_messages.rs` — backs `/rm`, `/recent-messages`, `/api/v2/recent-messages`: queries configured
-  recent-messages instances, then (unless `rm_only=true`) backfills older history from the best-ranked rustlog
-  instance day-by-day, tagging backfilled lines `historical=1;` the way Chatterino expects.
+  recent-messages instances and, concurrently (unless `rm_only=true`), reads the newest `limit` lines from the
+  best-ranked rustlog instance day-by-day, then merges the two: deduplicated by message ID (the recent-messages copy wins, as
+  only it carries `rm-deleted=1`), ordered by `tmi-sent-ts`, cut to `limit`. The sources overlap rather than
+  meet at a boundary, so rustlog lines are never dropped by timestamp. Rustlog lines are tagged
+  `historical=1;` the way Chatterino expects.
 - `web/` — route wiring (`mod.rs`), the public API handlers (`api.rs`), the new `/meta*` JSON endpoints that
   exist purely to feed the SvelteKit frontend (`meta.rs`, deliberately namespaced away from the public API so
   they can't collide with a real channel named e.g. `status`), and the embedded-frontend fallback handler

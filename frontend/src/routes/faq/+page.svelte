@@ -19,6 +19,11 @@
 			value: 'no-logs',
 			question: 'Why are there no logs for my channel?',
 			answer: 'faq-no-logs'
+		},
+		{
+			value: 'opt-out',
+			question: 'How can I opt out of logs?',
+			answer: 'faq-opt-out'
 		}
 	];
 </script>
@@ -72,13 +77,20 @@
 							>
 								GitHub
 							</a>.
-						{:else}
+						{:else if faq.answer === 'faq-no-logs'}
 							You should contact the maintainer of an available instance and ask them to add your
 							channel. Check the
 							<a href={resolve('/status')} class="font-medium text-link hover:text-link-hover"
 								>Status</a
 							>
 							section for more information about the instances.
+						{:else}
+							We do not store your logs, we fetch logs from available instances if they have logs
+							for that user. If you would like to opt out of a instance, you will need manually opt
+							out of each instance
+							<a href={resolve('/status')} class="font-medium text-link hover:text-link-hover">
+								here
+							</a> on their website.
 						{/if}
 					</Accordion.Content>
 				</Accordion.Item>

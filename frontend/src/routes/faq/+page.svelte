@@ -21,7 +21,7 @@
 			answer: 'faq-no-logs'
 		},
 		{
-		    value: 'opt-out',
+			value: 'opt-out',
 			question: 'How can I opt out of logs?',
 			answer: 'faq-opt-out'
 		}
@@ -85,10 +85,11 @@
 							>
 							section for more information about the instances.
 						{:else}
-						    We do not store your logs, we fetch logs from available instances if they have logs for that user.
-							If you would like to opt out of a instance, you will need manually opt out of each instance
+							We do not store your logs, we fetch logs from available instances if they have logs
+							for that user. If you would like to opt out of a instance, you will need manually opt
+							out of each instance
 							<a href={resolve('/status')} class="font-medium text-link hover:text-link-hover">
-							here
+								here
 							</a> on their website.
 						{/if}
 					</Accordion.Content>

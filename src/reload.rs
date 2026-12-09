@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde::Deserialize;
 use tracing::{error, info};
 
@@ -24,7 +25,7 @@ struct ChannelsResponse {
 /// instance's channel list. With `only_error` set, only instances currently
 /// flagged down are rechecked, and the shared "last updated" state / derived
 /// caches are left untouched (matching the original's error-recheck pass).
-pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool) {
+pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool, timeout: Duration) {
     let instances: Vec<String> = if only_error {
         state
             .config
@@ -50,34 +51,38 @@ pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool) {
     }
 
     let mut working = 0usize;
-    let results = futures::future::join_all(instances.iter().map(|key| {
-        let state = state.clone();
-        let key = key.clone();
-        async move {
-            let host = state.instance_host(&key);
-            let result = state
-                .http
-                .get(format!("https://{host}/channels"))
-                .timeout(http_client::RELOAD_TIMEOUT)
-                .send()
+    let mut pending: FuturesUnordered<_> = instances
+        .iter()
+        .map(|key| {
+            let state = state.clone();
+            let key = key.clone();
+            async move {
+                let host = state.instance_host(&key);
+                let result = state
+                    .http
+                    .get(format!("https://{host}/channels"))
+                    .timeout(timeout)
+                    .send()
+                    .await;
+
+                let outcome = async {
+                    let response = result?.error_for_status()?;
+                    let body: ChannelsResponse = response.json().await?;
+                    if body.channels.is_empty() {
+                        anyhow::bail!("No channels found");
+                    }
+                    Ok::<_, anyhow::Error>(body.channels)
+                }
                 .await;
 
-            let outcome = async {
-                let response = result?.error_for_status()?;
-                let body: ChannelsResponse = response.json().await?;
-                if body.channels.is_empty() {
-                    anyhow::bail!("No channels found");
-                }
-                Ok::<_, anyhow::Error>(body.channels)
+                (key, outcome)
             }
-            .await;
+        })
+        .collect();
 
-            (key, outcome)
-        }
-    }))
-    .await;
-
-    for (key, outcome) in results {
+    // Applied as each one arrives, so one slow instance doesn't hold back
+    // every other instance's list for the length of its download.
+    while let Some((key, outcome)) = pending.next().await {
         match outcome {
             Ok(mut channels) => {
                 for channel in &mut channels {
@@ -96,10 +101,15 @@ pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool) {
                 if !only_error {
                     error!("[{key}] Failed loading channels: {err}");
                 }
+                // A list that failed to refresh stays in use: a slow or
+                // briefly unreachable instance usually still serves lookups,
+                // and one that is really down is handled by the breaker in
+                // `logs/health.rs`.
                 state
                     .caches
                     .instance_channels
-                    .insert(key, InstanceChannels::empty());
+                    .entry(key)
+                    .or_insert_with(InstanceChannels::empty);
             }
         }
     }
@@ -166,11 +176,11 @@ pub fn spawn_loops(state: Arc<AppState>) {
 
 fn spawn_loop(state: Arc<AppState>, only_error: bool, period: Duration) {
     tokio::spawn(async move {
-        load_instance_channels(&state, only_error).await;
+        load_instance_channels(&state, only_error, http_client::CHANNELS_TIMEOUT).await;
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             interval.tick().await;
-            load_instance_channels(&state, only_error).await;
+            load_instance_channels(&state, only_error, http_client::CHANNELS_TIMEOUT).await;
         }
     });
 }

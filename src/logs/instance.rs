@@ -522,7 +522,7 @@ pub async fn get_instance(
     };
 
     if force {
-        reload::load_instance_channels(state, false).await;
+        reload::load_instance_channels(state, false, crate::http_client::RELOAD_TIMEOUT).await;
     }
 
     // A channel some instance already lists is resolved from that list, so

@@ -52,6 +52,10 @@ impl Resolve for Ipv4OnlyResolver {
 
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// The background `/channels` refresh gets far longer than anything on the
+/// request path: the largest instance lists millions of channels, tens of
+/// megabytes even compressed, and the timeout covers the whole body.
+pub const CHANNELS_TIMEOUT: Duration = Duration::from_secs(180);
 pub const MIRROR_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a mirrored log request waits for an instance to start responding
 /// before the next-ranked one is asked alongside it. Nothing is abandoned

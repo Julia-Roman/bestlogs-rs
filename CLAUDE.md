@@ -93,7 +93,10 @@ commit) before `nix build`/`nix flake check` will pick them up.
   `Caches`. Two different caching mechanisms coexist:
   - `instance_channels`/`unique_channels` (`DashMap`): each justlog/rustlog instance's channel list, refreshed by
     `reload.rs`'s background loops (full reload hourly, down-instances-only recheck every minute — an instance
-    with an empty channel list is considered down and excluded from `alive_instances()`). The values are
+    with an empty channel list is considered down and excluded from `alive_instances()`; a reload that fails
+    keeps the list it already had, so only an instance that has never loaded since startup is empty). The
+    background loops allow `CHANNELS_TIMEOUT` per list, since the largest is tens of MB even compressed, while
+    a `?force` reload on the request path keeps the short `RELOAD_TIMEOUT`. The values are
     `logs::channels::InstanceChannels`, not bare `Vec<Channel>`: the lists are enormous and every lookup membership-tests *every* alive
     instance, so it answers `contains()` by binary search — the vector is kept sorted by login (the common
     lookup), with a sorted `u32` index alongside it for `id:`-style references. `/instances` therefore

@@ -220,10 +220,6 @@ pub async fn mirror_request(
         let request = state
             .http
             .get(format!("{instance_link}{request_url}"))
-            // The body is piped through untouched, so the client must not
-            // negotiate compression it would then decode, which would also
-            // drop the upstream `Content-Length`.
-            .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .timeout(http_client::MIRROR_TIMEOUT)
             .send();
         let host = health_host(state, instance_link).to_string();

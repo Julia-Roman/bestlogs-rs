@@ -53,3 +53,9 @@ impl Resolve for Ipv4OnlyResolver {
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MIRROR_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a mirrored log request waits for an instance to start responding
+/// before the next-ranked one is asked alongside it. Nothing is abandoned
+/// when it expires, but it is still kept as long as `LIST_TIMEOUT`: queries
+/// that are slow by nature (`/stats` on a large channel takes seconds) would
+/// otherwise be sent to several instances every time.
+pub const MIRROR_HEDGE_DELAY: Duration = LIST_TIMEOUT;

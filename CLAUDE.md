@@ -127,7 +127,11 @@ commit) before `nix build`/`nix flake check` will pick them up.
   contributes whatever is already cached for it; it just stops getting new requests.
 - `logs/mirror.rs` — backs `/list`, `/channel/*`, `/channelid/*`: regex-extracts channel/user from the raw
   incoming URL, ranks via `get_instance`, rewrites the path to use resolved Twitch IDs, and proxies the request
-  through.
+  through. The proxying is hedged: an instance that errors or 5xxs is reported to `health.rs` and replaced by
+  the next-ranked one, and one that hasn't sent response headers within `MIRROR_HEDGE_DELAY` is kept waiting
+  while the next is asked alongside it (up to `MAX_ATTEMPTS`, tripped instances last) — the first to answer is
+  served, so a query that is slow everywhere still completes. Once headers are in the body is committed to the
+  client, so a stall mid-stream cannot fall back.
 - `logs/recent_messages.rs` — backs `/rm`, `/recent-messages`, `/api/v2/recent-messages`: queries configured
   recent-messages instances and, concurrently (unless `rm_only=true`), reads the newest `limit` lines from the
   best-ranked rustlog instance day-by-day, then merges the two: deduplicated by message ID (the recent-messages copy wins, as

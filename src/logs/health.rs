@@ -122,6 +122,14 @@ impl InstanceHealth {
         }
     }
 
+    /// Whether `host`'s breaker is open. Unlike `permit` this never claims
+    /// the half-open trial, so it is safe to ask without then reporting back.
+    pub fn is_tripped(&self, host: &str) -> bool {
+        self.entries
+            .get(host)
+            .is_some_and(|entry| entry.open_until.is_some())
+    }
+
     pub fn record_success(&self, host: &str, elapsed: Duration) {
         let mut entry = self.entries.entry(host.to_string()).or_default();
         let ms = elapsed.as_secs_f64() * 1000.0;

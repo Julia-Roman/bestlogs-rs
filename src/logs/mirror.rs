@@ -2,13 +2,19 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
+use futures::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
 use serde::Serialize;
+use tracing::info;
 
 use crate::http_client;
 use crate::logs::AvailableLogDate;
 use crate::state::AppState;
 use crate::util::{self, CHANNEL_LINK_REGEX, USER_LINK_REGEX};
+
+/// How many instances a single mirror request will ask at most, so one slow
+/// query can't fan out to the whole ranking.
+const MAX_ATTEMPTS: usize = 3;
 
 static ID_STYLE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"id[/=][0-9]+").unwrap());
 
@@ -51,29 +57,36 @@ fn merge_lists(lists: &[Arc<Vec<AvailableLogDate>>]) -> Vec<AvailableLogDate> {
     merged.into_values().rev().cloned().collect()
 }
 
-/// The first instance, in ranked order, whose list has the date the path
-/// asks for. A month entry (user lists only go down to the month) covers
-/// every day in it. `None` when the path isn't dated or nobody has that date.
-fn pick_for_date(
+/// The instances to try for this path, best first. For a dated path that
+/// is every instance whose list has the date — a month entry (user lists
+/// only go down to the month) covers every day in it — so a day some
+/// instance has is never asked of one that would 404 it. When the path
+/// isn't dated, or nobody lists that date, it is the whole ranking.
+fn candidate_instances(
     path: &str,
     instances: &[String],
     lists: &[Arc<Vec<AvailableLogDate>>],
-) -> Option<String> {
-    let caps = DATED_PATH_REGEX.captures(path)?;
-    let year: u32 = caps[1].parse().ok()?;
-    let month: u32 = caps[2].parse().ok()?;
-    let day: Option<u32> = caps.get(3).and_then(|d| d.as_str().parse().ok());
+) -> Vec<String> {
+    let with_date = || -> Option<Vec<String>> {
+        let caps = DATED_PATH_REGEX.captures(path)?;
+        let year: u32 = caps[1].parse().ok()?;
+        let month: u32 = caps[2].parse().ok()?;
+        let day: Option<u32> = caps.get(3).and_then(|d| d.as_str().parse().ok());
 
-    let has_date = |list: &Arc<Vec<AvailableLogDate>>| {
-        list.iter()
-            .filter_map(date_key)
-            .any(|(y, m, d)| y == year && m == month && (d == 0 || day.is_none_or(|day| d == day)))
+        let has_date = |list: &Arc<Vec<AvailableLogDate>>| {
+            list.iter().filter_map(date_key).any(|(y, m, d)| {
+                y == year && m == month && (d == 0 || day.is_none_or(|day| d == day))
+            })
+        };
+        let found: Vec<String> = instances
+            .iter()
+            .zip(lists)
+            .filter(|&(_, list)| has_date(list))
+            .map(|(instance, _)| instance.clone())
+            .collect();
+        (!found.is_empty()).then_some(found)
     };
-    instances
-        .iter()
-        .zip(lists)
-        .find(|&(_, list)| has_date(list))
-        .map(|(instance, _)| instance.clone())
+    with_date().unwrap_or_else(|| instances.to_vec())
 }
 
 /// Port of `extractValue`: pulls a channel/user token out of the raw mirror
@@ -116,8 +129,10 @@ pub enum MirrorOutcome {
 
 /// Port of `logsApi`: resolves the best instance for the channel/user
 /// embedded in the URL, rewrites the path to use resolved Twitch ids, and
-/// proxies the request through to that instance. `/list` is the exception:
-/// it is answered locally with the union of every instance's dates.
+/// proxies the request through to that instance — bringing in the next one
+/// in the ranking when it errors, 5xxs or is slow to start answering.
+/// `/list` is the exception: it is answered locally with the union of every
+/// instance's dates.
 ///
 /// `channel` and `user` are what `extract_value` pulled out of `raw_url`.
 pub async fn mirror_request(
@@ -162,15 +177,17 @@ pub async fn mirror_request(
         };
     }
 
-    // A day or month that some instance has should be served from one that
-    // has it, rather than 404 from whichever has the most days overall.
-    let instance_link = pick_for_date(path, ranked, lists).or_else(|| ranked.first().cloned());
-    let Some(instance_link) = instance_link else {
+    // Instances whose breaker is open go last rather than being dropped: a
+    // tripped instance may still be the only one holding the requested day.
+    let mut candidates = candidate_instances(path, ranked, lists);
+    candidates.sort_by_key(|link| state.health.is_tripped(health_host(state, link)));
+    candidates.truncate(MAX_ATTEMPTS);
+    if candidates.is_empty() {
         return MirrorOutcome::NotFound {
             status: 404,
             message: "No channel logs found".to_string(),
         };
-    };
+    }
 
     let channel_id = match &data.request.channel {
         Some(c) => c.id.clone(),
@@ -199,18 +216,80 @@ pub async fn mirror_request(
             .into_owned();
     }
 
-    let response = state
-        .http
-        .get(format!("{instance_link}{request_url}"))
-        .timeout(http_client::MIRROR_TIMEOUT)
-        .send()
-        .await;
-
-    let response = match response {
-        Ok(r) => r,
-        Err(err) => return MirrorOutcome::UpstreamError(err.to_string()),
+    let fetch = |instance_link: &str| {
+        let request = state
+            .http
+            .get(format!("{instance_link}{request_url}"))
+            .timeout(http_client::MIRROR_TIMEOUT)
+            .send();
+        let host = health_host(state, instance_link).to_string();
+        async move { (host, request.await) }
     };
 
+    // Hedged rather than sequential: an instance that hasn't started
+    // answering within `MIRROR_HEDGE_DELAY` is not abandoned, the next one is
+    // just asked as well, and whichever responds first is served. A stalled
+    // instance therefore costs one hedge delay, while a query that is slow
+    // everywhere (a search across a huge channel) still gets its answer
+    // instead of an error. `send` resolves once the response headers are in,
+    // so the delay only bounds the wait for an instance to start answering;
+    // the body stays under the request's own overall timeout. Returning drops
+    // `pending`, which cancels the requests that lost.
+    let mut pending = FuturesUnordered::new();
+    let mut remaining = candidates.iter();
+    let mut last_error = String::new();
+    let mut server_error = None;
+
+    loop {
+        if pending.is_empty() {
+            match remaining.next() {
+                Some(link) => pending.push(fetch(link)),
+                None => break,
+            }
+        }
+
+        let finished = if remaining.len() == 0 {
+            pending.next().await
+        } else {
+            match tokio::time::timeout(http_client::MIRROR_HEDGE_DELAY, pending.next()).await {
+                Ok(finished) => finished,
+                Err(_) => {
+                    if let Some(link) = remaining.next() {
+                        info!("Mirror of {path} is slow to answer; also asking {link}");
+                        pending.push(fetch(link));
+                    }
+                    continue;
+                }
+            }
+        };
+        let Some((host, result)) = finished else {
+            continue;
+        };
+
+        match result {
+            Err(err) => {
+                last_error = err.to_string();
+                state.health.record_failure(&host, &last_error);
+            }
+            // A 4xx is the instance's answer and goes back to the client; a
+            // 5xx is only passed through when nobody else has a better one.
+            Ok(response) if response.status().is_server_error() => {
+                state
+                    .health
+                    .record_failure(&host, response.status().as_str());
+                server_error = Some(response);
+            }
+            Ok(response) => return proxied(response, source),
+        }
+    }
+
+    match server_error {
+        Some(response) => proxied(response, source),
+        None => MirrorOutcome::UpstreamError(last_error),
+    }
+}
+
+fn proxied(response: reqwest::Response, source: Vec<String>) -> MirrorOutcome {
     let status = response.status().as_u16();
     let content_length = response.content_length();
     let content_type = response
@@ -236,4 +315,14 @@ pub async fn mirror_request(
         body: Body::new(reqwest::Body::from(response)),
         source,
     }
+}
+
+/// The key `logs/health.rs` tracks an instance under, from its `https://{key}`
+/// link.
+fn health_host<'a>(state: &'a AppState, instance_link: &'a str) -> &'a str {
+    state.instance_host(
+        instance_link
+            .strip_prefix("https://")
+            .unwrap_or(instance_link),
+    )
 }

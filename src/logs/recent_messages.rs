@@ -21,7 +21,7 @@ const RUSTLOG_DAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// opens one request per joined channel, so a slow log instance must not be
 /// able to hold each of them for its full timeout; past this the response
 /// is recent-messages alone.
-const LOG_MERGE_DEADLINE: Duration = Duration::from_secs(2);
+const LOG_MERGE_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_BACKFILL_DAYS: usize = 7;
 const MAX_RETRIES: usize = 3;
 
@@ -339,12 +339,15 @@ async fn fetch_recent(state: &AppState, channel: &str, raw_query: &str) -> Recen
         rm_instance = format!("https://{entry}");
         status = status_code;
 
-        if status_code == 200 && !body.messages.is_empty() {
-            let filtered: Vec<String> = body
-                .messages
-                .into_iter()
-                .filter(|m| !m.contains(":tmi.twitch.tv ROOMSTATE #"))
-                .collect();
+        // Filtered before the emptiness check: an instance holding nothing
+        // but a ROOMSTATE has no messages either, and the next one may.
+        let filtered: Vec<String> = body
+            .messages
+            .into_iter()
+            .filter(|m| !m.contains(":tmi.twitch.tv ROOMSTATE #"))
+            .collect();
+
+        if status_code == 200 && !filtered.is_empty() {
             error_code = body.error_code;
             error = body.error;
             info!(

@@ -68,6 +68,12 @@
               pkgs.pkg-config
             ];
 
+            # Newer nixpkgs tells -sys crates to link system libraries, which
+            # stops zstd-sys, aws-lc-sys and tikv-jemalloc-sys since none of
+            # those are in buildInputs. Keep building the copies they vendor,
+            # as before: jemalloc in particular is configured by its crate.
+            dontCargoUseSystemLibs = true;
+
             # Security/SystemConfiguration are provided by the platform SDK
             # automatically; only libiconv needs adding explicitly.
             buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.libiconv ];

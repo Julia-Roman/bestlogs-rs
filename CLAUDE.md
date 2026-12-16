@@ -131,7 +131,8 @@ commit) before `nix build`/`nix flake check` will pick them up.
 - `logs/mirror.rs` — backs `/list`, `/channel/*`, `/channelid/*`: regex-extracts channel/user from the raw
   incoming URL, ranks via `get_instance`, rewrites the path to use resolved Twitch IDs, and proxies the request
   through. The proxying is hedged: an instance that errors or 5xxs is reported to `health.rs` and replaced by
-  the next-ranked one, and one that hasn't sent response headers within `MIRROR_HEDGE_DELAY` is kept waiting
+  the next-ranked one (a 429 or 403 is replaced the same way but not reported, since an instance that refuses us is still up),
+  and one that hasn't sent response headers within `MIRROR_HEDGE_DELAY` is kept waiting
   while the next is asked alongside it (up to `MAX_ATTEMPTS`, tripped instances last) — the first to answer is
   served, so a query that is slow everywhere still completes. Once headers are in the body is committed to the
   client, so a stall mid-stream cannot fall back.

@@ -238,7 +238,7 @@ pub async fn mirror_request(
     let mut pending = FuturesUnordered::new();
     let mut remaining = candidates.iter();
     let mut last_error = String::new();
-    let mut server_error = None;
+    let mut unanswered = None;
 
     loop {
         if pending.is_empty() {
@@ -271,19 +271,36 @@ pub async fn mirror_request(
                 last_error = err.to_string();
                 state.health.record_failure(&host, &last_error);
             }
-            // A 4xx is the instance's answer and goes back to the client; a
-            // 5xx is only passed through when nobody else has a better one.
+            // Any other 4xx is the instance's answer and goes back to the
+            // client; a 5xx is only passed through when nobody else has a
+            // better one.
             Ok(response) if response.status().is_server_error() => {
                 state
                     .health
                     .record_failure(&host, response.status().as_str());
-                server_error = Some(response);
+                unanswered = Some(response);
+            }
+            // A 429 or 403 says nothing about the logs, only that this
+            // instance won't serve us, so the next one is asked instead. It is
+            // not a health failure: the instance is up, and tripping its
+            // breaker would also pull it out of the fan-out.
+            Ok(response)
+                if matches!(
+                    response.status(),
+                    reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::FORBIDDEN
+                ) =>
+            {
+                info!(
+                    "Mirror of {path} got a {} from {host}; trying the next instance",
+                    response.status().as_u16()
+                );
+                unanswered = Some(response);
             }
             Ok(response) => return proxied(response, source),
         }
     }
 
-    match server_error {
+    match unanswered {
         Some(response) => proxied(response, source),
         None => MirrorOutcome::UpstreamError(last_error),
     }

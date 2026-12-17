@@ -118,15 +118,17 @@ fn with_source(mut response: Response, source: &impl serde::Serialize) -> Respon
 pub async fn health(State(state): State<Arc<AppState>>) -> Response {
     let start = std::time::Instant::now();
     let (count, down) = state.caches.stats();
-    let channel_count = state.caches.unique_channels.len();
-    let instances: HashMap<String, usize> = state
-        .caches
-        .instance_channels
-        .iter()
-        .map(|entry| (entry.key().clone(), entry.value().len()))
-        .collect();
+    let twitch = state.caches.unique_channels.len();
+    let kick = state.kick.unique_channels.len();
+    let mut instances: HashMap<String, usize> = HashMap::new();
+    for caches in [&state.caches, &state.kick] {
+        for entry in caches.instance_channels.iter() {
+            *instances.entry(entry.key().clone()).or_default() += entry.value().len();
+        }
+    }
 
-    let status = if channel_count == 0 { 500 } else { 200 };
+    // Twitch alone decides: its lists are the ones every instance serves.
+    let status = if twitch == 0 { 500 } else { 200 };
 
     json_status(
         status,
@@ -134,7 +136,8 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
             "elapsed": crate::logs::Elapsed::since(start),
             "instancesStats": { "count": count, "down": down },
             "instances": instances,
-            "channels": channel_count,
+            "channels": twitch + kick,
+            "platforms": { "twitch": twitch, "kick": kick },
         }),
     )
 }

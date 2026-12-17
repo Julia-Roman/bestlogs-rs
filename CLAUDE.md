@@ -151,6 +151,16 @@ commit) before `nix build`/`nix flake check` will pick them up.
   config (`enabled`, `events`, `intervalSeconds`, `trustProxy`); with `trustProxy` off (the default) only the
   peer address counts, since forwarding headers are forgeable on a directly-exposed deployment. The peer
   address reaches it because `main.rs` serves via `into_make_service_with_connect_info`.
+- `platform.rs` — `Platform` (Twitch or Kick). An instance with `"kick": true` in the config serves Kick's logs
+  under `/kick`, and `web/mod.rs` nests the lookup, redirect, mirror, `/channels` and `/instances` routes there
+  too, each handler told its platform by an `Extension`. Kick has its own `Caches` (`AppState::kick`,
+  `caches_of(platform)`), its own reload loops and its own key in `logs/health.rs` (`{host}/kick`: Kick's routes
+  answer at their own pace, and sharing Twitch's timing would time them out and trip the breaker for both).
+  Nothing resolves a Kick user or channel but the instances' channel lists: a channel none lists is a 404, and a
+  user goes to the instance as the request named them (`user=` or `userid=`), so `request.user` carries only
+  that. Kick mirror URLs are parsed by segment (`mirror::kick_refs`), not with the Twitch regexes, since a slug
+  has `-` and may be long. There is no Kick `/namehistory` or recent-messages. `/meta/search` takes
+  `platform=kick` or `all`, the latter tagging each result with its platform.
 - `util.rs` — shared regexes. They spell out `[a-z0-9_]` explicitly instead of using the `regex` crate's
   Unicode-aware `\w`, to match JS's ASCII-only `\w` semantics from the original.
 

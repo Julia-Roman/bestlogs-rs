@@ -38,7 +38,8 @@
       "maintainer": "Leafyzito"
     },
     "logs.cyex.app": {
-      "maintainer": "seryxx"
+      "maintainer": "seryxx",
+      "kick": true
     },
     "logs.mrchuw.com.br": {
       "maintainer": "Mr_Chuw"

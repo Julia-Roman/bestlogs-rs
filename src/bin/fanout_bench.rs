@@ -23,6 +23,8 @@ mod config;
 mod http_client;
 #[path = "../logs/mod.rs"]
 mod logs;
+#[path = "../platform.rs"]
+mod platform;
 #[path = "../reload.rs"]
 mod reload;
 #[path = "../state.rs"]
@@ -456,6 +458,7 @@ async fn main() {
             JustlogInstanceMeta {
                 maintainer: Some("bench".to_string()),
                 alternate: Some(format!("127.0.0.1:{port}")),
+                kick: false,
             },
         );
         mocks.push((profile.name.to_string(), stats));
@@ -562,8 +565,16 @@ async fn main() {
 
                 let at = started.elapsed();
                 let call = Instant::now();
-                let result =
-                    get_instance(&state, channel, user.as_deref(), false, false, None).await;
+                let result = get_instance(
+                    &state,
+                    platform::Platform::Twitch,
+                    channel,
+                    user.as_deref(),
+                    false,
+                    false,
+                    None,
+                )
+                .await;
                 samples.push(Sample {
                     at,
                     latency: call.elapsed(),

@@ -31,6 +31,7 @@ export default defineConfig({
 			// regex form (leading ^) so the bare `/api` docs page still hits the SvelteKit route
 			'^/api/.+': 'http://127.0.0.1:2028',
 			'/rdr': 'http://127.0.0.1:2028',
+			'/kick': 'http://127.0.0.1:2028',
 			'/list': 'http://127.0.0.1:2028',
 			'/channel': 'http://127.0.0.1:2028',
 			'/channelid': 'http://127.0.0.1:2028',

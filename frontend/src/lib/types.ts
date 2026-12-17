@@ -24,6 +24,7 @@ export interface ContactMeta {
 export interface StatusInstance {
 	maintainer?: string;
 	channels: number;
+	kickChannels?: number;
 	up: boolean;
 }
 

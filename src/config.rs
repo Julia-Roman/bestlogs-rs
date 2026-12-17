@@ -24,6 +24,9 @@ pub struct JustlogInstanceMeta {
     /// map key stays the public/display hostname (matches the original's
     /// `justlogsInstances[url].alternate` override).
     pub alternate: Option<String>,
+    /// The instance also serves Kick logs, under `/kick`.
+    #[serde(default)]
+    pub kick: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

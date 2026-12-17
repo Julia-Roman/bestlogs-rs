@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
@@ -11,13 +12,14 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::json;
 
-use crate::logs::mirror::{MirrorOutcome, extract_value, mirror_request};
+use crate::logs::mirror::{MirrorOutcome, extract_value, kick_refs, mirror_request};
 use crate::logs::{
     instance::get_instance, namehistory::get_name_history, recent_messages::get_recent_messages,
 };
+use crate::platform::Platform;
 use crate::state::AppState;
 use crate::stats::spawn_stats;
-use crate::util::{self, CHANNEL_LINK_REGEX, USER_LINK_REGEX, is_user_or_channel};
+use crate::util::{self, CHANNEL_LINK_REGEX, USER_LINK_REGEX};
 
 const X_SOURCE: HeaderName = HeaderName::from_static("x-source");
 
@@ -25,6 +27,12 @@ fn request_url(uri: &Uri) -> String {
     uri.path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| uri.path().to_string())
+}
+
+/// The URL a request came in on. A nested route's `Uri` has lost the
+/// platform's prefix, which analytics should still see.
+fn full_url(platform: Platform, uri: &Uri) -> String {
+    format!("{}{}", platform.path(), request_url(uri))
 }
 
 fn json_status<T: serde::Serialize>(status: u16, body: T) -> Response {
@@ -133,23 +141,25 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
 
 pub async fn instances(
     State(state): State<Arc<AppState>>,
+    Extension(platform): Extension<Platform>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
     spawn_stats(
         state.clone(),
         &headers,
-        &request_url(&uri),
+        &full_url(platform, &uri),
         "instances",
         json!({}),
     );
 
-    let (count, down) = state.caches.stats();
+    let caches = state.caches_of(platform);
+    let (count, down) = caches.stats();
 
     json_status(
         200,
         InstancesBody {
-            instances: MapEntries(&state.caches.instance_channels),
+            instances: MapEntries(&caches.instance_channels),
             instances_stats: InstancesStats { count, down },
         },
     )
@@ -157,23 +167,25 @@ pub async fn instances(
 
 pub async fn channels(
     State(state): State<Arc<AppState>>,
+    Extension(platform): Extension<Platform>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
     spawn_stats(
         state.clone(),
         &headers,
-        &request_url(&uri),
+        &full_url(platform, &uri),
         "channels",
         json!({}),
     );
 
-    let (count, down) = state.caches.stats();
+    let caches = state.caches_of(platform);
+    let (count, down) = caches.stats();
 
     json_status(
         200,
         ChannelsBody {
-            channels: MapValues(&state.caches.unique_channels),
+            channels: MapValues(&caches.unique_channels),
             instances_stats: InstancesStats { count, down },
         },
     )
@@ -202,6 +214,7 @@ fn lookup_stats(channel: &str, user: Option<&str>) -> serde_json::Value {
 
 async fn api_lookup(
     state: Arc<AppState>,
+    platform: Platform,
     headers: HeaderMap,
     uri: Uri,
     channel_raw: String,
@@ -214,23 +227,32 @@ async fn api_lookup(
     spawn_stats(
         state.clone(),
         &headers,
-        &request_url(&uri),
+        &full_url(platform, &uri),
         "api",
         lookup_stats(&channel, user.as_deref()),
     );
 
     let mut error = None;
-    if !is_user_or_channel(&channel) {
+    if !platform.is_user_or_channel(&channel) {
         error = Some(format!("Invalid channel or channel ID: {channel}"));
     }
     if let Some(user) = &user
-        && !is_user_or_channel(user)
+        && !platform.is_user_or_channel(user)
     {
         error = Some(format!("Invalid username or user ID: {user}"));
     }
 
     let pretty = flag(&query.pretty);
-    let result = get_instance(&state, &channel, user.as_deref(), false, pretty, error).await;
+    let result = get_instance(
+        &state,
+        platform,
+        &channel,
+        user.as_deref(),
+        false,
+        pretty,
+        error,
+    )
+    .await;
 
     if flag(&query.plain) {
         let code = StatusCode::from_u16(result.status).unwrap_or(StatusCode::BAD_REQUEST);
@@ -250,22 +272,24 @@ async fn api_lookup(
 
 pub async fn api_channel(
     State(state): State<Arc<AppState>>,
+    Extension(platform): Extension<Platform>,
     Path(channel): Path<String>,
     Query(query): Query<ApiQuery>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    api_lookup(state, headers, uri, channel, None, query).await
+    api_lookup(state, platform, headers, uri, channel, None, query).await
 }
 
 pub async fn api_channel_user(
     State(state): State<Arc<AppState>>,
+    Extension(platform): Extension<Platform>,
     Path((channel, user)): Path<(String, String)>,
     Query(query): Query<ApiQuery>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    api_lookup(state, headers, uri, channel, Some(user), query).await
+    api_lookup(state, platform, headers, uri, channel, Some(user), query).await
 }
 
 fn error_redirect(status: u16, message: &str) -> Response {
@@ -283,6 +307,7 @@ pub struct RdrQuery {
 
 async fn rdr_lookup(
     state: Arc<AppState>,
+    platform: Platform,
     headers: HeaderMap,
     channel_raw: String,
     user_raw: Option<String>,
@@ -291,17 +316,26 @@ async fn rdr_lookup(
     let channel = util::format_username(&channel_raw);
     let user = user_raw.as_deref().map(util::format_username);
 
-    if !is_user_or_channel(&channel) {
+    if !platform.is_user_or_channel(&channel) {
         return error_redirect(400, &format!("Invalid channel or channel ID: {channel}"));
     }
     if let Some(user) = &user
-        && !is_user_or_channel(user)
+        && !platform.is_user_or_channel(user)
     {
         return error_redirect(400, &format!("Invalid username or user ID: {user}"));
     }
 
     let pretty = flag(&query.pretty);
-    let result = get_instance(&state, &channel, user.as_deref(), false, pretty, None).await;
+    let result = get_instance(
+        &state,
+        platform,
+        &channel,
+        user.as_deref(),
+        false,
+        pretty,
+        None,
+    )
+    .await;
 
     if let Some(error) = &result.error {
         return error_redirect(result.status, error);
@@ -310,7 +344,7 @@ async fn rdr_lookup(
     spawn_stats(
         state.clone(),
         &headers,
-        &format!("/rdr/{channel_raw}"),
+        &format!("{}/rdr/{channel_raw}", platform.path()),
         "rdr",
         lookup_stats(&channel, user.as_deref()),
     );
@@ -323,20 +357,22 @@ async fn rdr_lookup(
 
 pub async fn rdr_channel(
     State(state): State<Arc<AppState>>,
+    Extension(platform): Extension<Platform>,
     Path(channel): Path<String>,
     Query(query): Query<RdrQuery>,
     headers: HeaderMap,
 ) -> Response {
-    rdr_lookup(state, headers, channel, None, query).await
+    rdr_lookup(state, platform, headers, channel, None, query).await
 }
 
 pub async fn rdr_channel_user(
     State(state): State<Arc<AppState>>,
+    Extension(platform): Extension<Platform>,
     Path((channel, user)): Path<(String, String)>,
     Query(query): Query<RdrQuery>,
     headers: HeaderMap,
 ) -> Response {
-    rdr_lookup(state, headers, channel, Some(user), query).await
+    rdr_lookup(state, platform, headers, channel, Some(user), query).await
 }
 
 pub async fn namehistory(
@@ -394,16 +430,31 @@ pub async fn recent_messages(
 
 /// Sends no analytics event: Chatterino-style clients hit this for every log
 /// page they load, which made it ~80% of the Umami database.
-pub async fn mirror(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+pub async fn mirror(
+    State(state): State<Arc<AppState>>,
+    Extension(platform): Extension<Platform>,
+    uri: Uri,
+) -> Response {
     let raw_url = request_url(&uri);
-    let channel = extract_value(&raw_url, &CHANNEL_LINK_REGEX);
-    let user = extract_value(&raw_url, &USER_LINK_REGEX);
-
-    let Some(channel) = channel else {
-        return text_status(StatusCode::NOT_FOUND, "Invalid channel or channel ID");
+    let (channel, user) = match platform {
+        Platform::Twitch => (
+            extract_value(&raw_url, &CHANNEL_LINK_REGEX),
+            extract_value(&raw_url, &USER_LINK_REGEX),
+        ),
+        Platform::Kick => kick_refs(&raw_url),
     };
 
-    match mirror_request(&state, &raw_url, &channel, user.as_deref()).await {
+    let Some(channel) = channel.filter(|channel| platform.is_user_or_channel(channel)) else {
+        return text_status(StatusCode::NOT_FOUND, "Invalid channel or channel ID");
+    };
+    if user
+        .as_deref()
+        .is_some_and(|user| !platform.is_user_or_channel(user))
+    {
+        return text_status(StatusCode::NOT_FOUND, "Invalid username or user ID");
+    }
+
+    match mirror_request(&state, platform, &raw_url, &channel, user.as_deref()).await {
         MirrorOutcome::NotFound { status, message } => text_status(
             StatusCode::from_u16(status).unwrap_or(StatusCode::NOT_FOUND),
             message,

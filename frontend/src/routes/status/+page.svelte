@@ -104,6 +104,9 @@
 						<span class="flex items-center gap-1 text-fg-subtle">
 							<Users class="h-3.5 w-3.5" />
 							{new Intl.NumberFormat().format(info.channels)}
+							{#if info.kickChannels}
+								<span>+ {new Intl.NumberFormat().format(info.kickChannels)} Kick</span>
+							{/if}
 						</span>
 					{/if}
 				</div>

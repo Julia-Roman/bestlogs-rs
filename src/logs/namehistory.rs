@@ -46,29 +46,33 @@ pub async fn get_name_history(
         return Ok(NameHistoryResult::default());
     }
 
-    let results: Vec<(String, Option<Vec<PreviousName>>)> =
-        futures::future::join_all(state.alive_instances().into_iter().map(|key| {
-            let user_id = &user_id;
-            async move {
-                let host = state.instance_host(key);
-                let response = state
-                    .http
-                    .get(format!("https://{host}/namehistory/{user_id}"))
-                    .timeout(http_client::RELOAD_TIMEOUT)
-                    .send()
-                    .await;
+    let results: Vec<(String, Option<Vec<PreviousName>>)> = futures::future::join_all(
+        state
+            .alive_instances(crate::platform::Platform::Twitch)
+            .into_iter()
+            .map(|key| {
+                let user_id = &user_id;
+                async move {
+                    let host = state.instance_host(key);
+                    let response = state
+                        .http
+                        .get(format!("https://{host}/namehistory/{user_id}"))
+                        .timeout(http_client::RELOAD_TIMEOUT)
+                        .send()
+                        .await;
 
-                let entries = match response {
-                    Ok(res) if res.status().is_success() => {
-                        res.json::<Vec<PreviousName>>().await.ok()
-                    }
-                    _ => None,
-                };
+                    let entries = match response {
+                        Ok(res) if res.status().is_success() => {
+                            res.json::<Vec<PreviousName>>().await.ok()
+                        }
+                        _ => None,
+                    };
 
-                (host.to_string(), entries)
-            }
-        }))
-        .await;
+                    (host.to_string(), entries)
+                }
+            }),
+    )
+    .await;
 
     let mut source_instances = Vec::new();
     let mut name_history: Vec<PreviousName> = Vec::new();

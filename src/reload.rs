@@ -10,6 +10,7 @@ use tracing::{error, info};
 use crate::http_client;
 use crate::logs::Channel;
 use crate::logs::channels::InstanceChannels;
+use crate::platform::Platform;
 use crate::state::AppState;
 
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -25,15 +26,22 @@ struct ChannelsResponse {
 /// instance's channel list. With `only_error` set, only instances currently
 /// flagged down are rechecked, and the shared "last updated" state / derived
 /// caches are left untouched (matching the original's error-recheck pass).
-pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool, timeout: Duration) {
+pub async fn load_instance_channels(
+    state: &Arc<AppState>,
+    platform: Platform,
+    only_error: bool,
+    timeout: Duration,
+) {
+    let caches = state.caches_of(platform);
+    let tag = match platform {
+        Platform::Twitch => "Logs",
+        Platform::Kick => "Kick logs",
+    };
     let instances: Vec<String> = if only_error {
         state
-            .config
-            .justlogs_instances
-            .keys()
+            .instances(platform)
             .filter(|key| {
-                state
-                    .caches
+                caches
                     .instance_channels
                     .get(*key)
                     .map(|entry| entry.is_empty())
@@ -42,11 +50,13 @@ pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool, tim
             .cloned()
             .collect()
     } else {
-        state.config.justlogs_instances.keys().cloned().collect()
+        state.instances(platform).cloned().collect()
     };
 
-    if instances.is_empty() && !only_error {
-        info!("[Logs] No instances found");
+    if instances.is_empty() {
+        if !only_error && platform == Platform::Twitch {
+            info!("[{tag}] No instances found");
+        }
         return;
     }
 
@@ -60,7 +70,7 @@ pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool, tim
                 let host = state.instance_host(&key);
                 let result = state
                     .http
-                    .get(format!("https://{host}/channels"))
+                    .get(format!("https://{host}{}/channels", platform.path()))
                     .timeout(timeout)
                     .send()
                     .await;
@@ -86,14 +96,13 @@ pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool, tim
         match outcome {
             Ok(mut channels) => {
                 for channel in &mut channels {
-                    intern(&state.caches.unique_channels, channel);
+                    intern(&caches.unique_channels, channel);
                 }
                 if !only_error {
                     info!("[{key}] Loaded {} channels", channels.len());
                 }
                 working += 1;
-                state
-                    .caches
+                caches
                     .instance_channels
                     .insert(key, InstanceChannels::new(channels));
             }
@@ -105,8 +114,7 @@ pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool, tim
                 // briefly unreachable instance usually still serves lookups,
                 // and one that is really down is handled by the breaker in
                 // `logs/health.rs`.
-                state
-                    .caches
+                caches
                     .instance_channels
                     .entry(key)
                     .or_insert_with(InstanceChannels::empty);
@@ -121,28 +129,31 @@ pub async fn load_instance_channels(state: &Arc<AppState>, only_error: bool, tim
     if !only_error || working > 0 {
         let index = {
             let state = state.clone();
-            tokio::task::spawn_blocking(move || state.caches.rebuild_search_index()).await
+            tokio::task::spawn_blocking(move || state.caches_of(platform).rebuild_search_index())
+                .await
         };
 
         match index {
             Ok(index) if !only_error => info!(
-                "[Logs] Search index: {} channels, {:.1} MB",
+                "[{tag}] Search index: {} channels, {:.1} MB",
                 index.len(),
                 index.footprint_bytes() as f64 / (1024.0 * 1024.0)
             ),
             Ok(_) => {}
-            Err(err) => error!("[Logs] Failed rebuilding the search index: {err}"),
+            Err(err) => error!("[{tag}] Failed rebuilding the search index: {err}"),
         }
     }
 
     if !only_error {
-        state.mark_updated();
-        state.caches.clear_derived();
+        if platform == Platform::Twitch {
+            state.mark_updated();
+        }
+        caches.clear_derived();
         info!(
-            "[Logs] Loaded {} unique channels from {}/{} instances",
-            state.caches.unique_channels.len(),
+            "[{tag}] Loaded {} unique channels from {}/{} instances",
+            caches.unique_channels.len(),
             working,
-            state.caches.instance_channels.len()
+            caches.instance_channels.len()
         );
     }
 }
@@ -170,17 +181,20 @@ fn intern(unique: &DashMap<Arc<str>, Channel>, channel: &mut Channel) {
 /// starts accepting connections immediately while channels load in the
 /// background, same as the original.
 pub fn spawn_loops(state: Arc<AppState>) {
-    spawn_loop(state.clone(), false, RELOAD_INTERVAL);
-    spawn_loop(state, true, DOWN_RECHECK_INTERVAL);
+    for platform in Platform::ALL {
+        spawn_loop(state.clone(), platform, false, RELOAD_INTERVAL);
+        spawn_loop(state.clone(), platform, true, DOWN_RECHECK_INTERVAL);
+    }
 }
 
-fn spawn_loop(state: Arc<AppState>, only_error: bool, period: Duration) {
+fn spawn_loop(state: Arc<AppState>, platform: Platform, only_error: bool, period: Duration) {
     tokio::spawn(async move {
-        load_instance_channels(&state, only_error, http_client::CHANNELS_TIMEOUT).await;
+        load_instance_channels(&state, platform, only_error, http_client::CHANNELS_TIMEOUT).await;
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             interval.tick().await;
-            load_instance_channels(&state, only_error, http_client::CHANNELS_TIMEOUT).await;
+            load_instance_channels(&state, platform, only_error, http_client::CHANNELS_TIMEOUT)
+                .await;
         }
     });
 }

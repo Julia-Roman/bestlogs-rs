@@ -9,6 +9,7 @@ use tracing::{error, info, warn};
 
 use crate::logs::health::Permit;
 use crate::logs::{AvailableLogDate, Elapsed, instance::get_instance};
+use crate::platform::Platform;
 use crate::state::AppState;
 use crate::util::TMI_SENT_REGEX;
 
@@ -270,7 +271,7 @@ async fn backfill(
     channel: &str,
     limit: usize,
 ) -> Option<(String, Vec<String>)> {
-    let logs = get_instance(state, channel, None, false, false, None).await;
+    let logs = get_instance(state, Platform::Twitch, channel, None, false, false, None).await;
     let channel_id = logs.request.channel.as_ref().map_or("", |c| c.id.as_str());
 
     let mut instances = logs.channel_logs.instances;

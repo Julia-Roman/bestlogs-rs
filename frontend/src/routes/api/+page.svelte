@@ -8,7 +8,8 @@
 		Server,
 		LayoutGrid,
 		HeartPulse,
-		MessagesSquare
+		MessagesSquare,
+		Tv
 	} from '@lucide/svelte';
 	import type { Component } from 'svelte';
 
@@ -104,6 +105,24 @@
 			path: 'health',
 			description: 'Health check for the API with basic data.',
 			examples: [{ href: '/health', label: '/health' }]
+		},
+		{
+			icon: Tv,
+			title: 'Kick',
+			path: 'kick/…',
+			description:
+				'Kick logs, from the instances that carry them. The mirror, API, redirect, instances and channels endpoints are the same under /kick. A user is not resolved, so name them however the instance should be asked.',
+			params: [
+				{ name: ':channel', desc: 'A slug (destiny) or an id (id:1823122)' },
+				{ name: ':user (optional)', desc: 'A slug (boomaster07) or an id (id:89283916)' }
+			],
+			examples: [
+				{ href: '/kick/channel/destiny', label: '/kick/channel/destiny' },
+				{ href: '/kick/list?channel=destiny', label: '/kick/list?channel=destiny' },
+				{ href: '/kick/api/destiny/boomaster07', label: '/kick/api/destiny/boomaster07' },
+				{ href: '/kick/rdr/destiny', label: '/kick/rdr/destiny' },
+				{ href: '/kick/channels', label: '/kick/channels' }
+			]
 		},
 		{
 			icon: MessagesSquare,

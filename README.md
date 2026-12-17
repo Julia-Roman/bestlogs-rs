@@ -8,6 +8,10 @@ availability across [justlog](https://github.com/gempir/justlog)/[rustlog](https
 instances and [recent-messages2](https://github.com/robotty/recent-messages2) instances, ranks them, and serves
 lookup/redirect/mirror endpoints plus a small static site — all from a single self-contained binary.
 
+An instance whose config entry sets `"kick": true` also serves Kick logs under `/kick`, and Best Logs then answers
+the same lookup, redirect and mirror routes for Kick under its own `/kick` (`/kick/channel/destiny`,
+`/kick/api/destiny`, `/kick/channels`).
+
 ## Development
 
 With [Nix](https://nixos.org) (flakes enabled), `nix develop` drops you into a shell with the exact Rust and Node

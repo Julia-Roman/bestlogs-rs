@@ -12,6 +12,7 @@ use crate::logs::health::InstanceHealth;
 use crate::logs::instance::UserProbe;
 use crate::logs::search::{SearchIndex, SearchIndexBuilder};
 use crate::logs::{AvailableLogDate, Channel};
+use crate::platform::Platform;
 use crate::twitch::TwitchUser;
 use crate::util;
 
@@ -182,7 +183,11 @@ pub struct AppState {
     pub health: InstanceHealth,
     pub version: String,
     pub commit: String,
+    /// Twitch's caches, and the Twitch user lookups.
     pub caches: Caches,
+    /// Kick's channel lists and probe results. A Kick id says nothing about
+    /// the Twitch user with the same number, so nothing is shared.
+    pub kick: Caches,
     pub last_updated_ms: AtomicI64,
     pub started_at_ms: i64,
 }
@@ -196,6 +201,7 @@ impl AppState {
             version: env!("CARGO_PKG_VERSION").to_string(),
             commit: env!("GIT_COMMIT_HASH").to_string(),
             caches: Caches::new(),
+            kick: Caches::new(),
             last_updated_ms: AtomicI64::new(util::now_ms()),
             started_at_ms: util::now_ms(),
         }
@@ -210,6 +216,22 @@ impl AppState {
             .store(util::now_ms(), Ordering::Relaxed);
     }
 
+    pub fn caches_of(&self, platform: Platform) -> &Caches {
+        match platform {
+            Platform::Twitch => &self.caches,
+            Platform::Kick => &self.kick,
+        }
+    }
+
+    /// The configured instances that carry `platform`'s logs.
+    pub fn instances(&self, platform: Platform) -> impl Iterator<Item = &String> {
+        self.config
+            .justlogs_instances
+            .iter()
+            .filter(move |(_, meta)| platform == Platform::Twitch || meta.kick)
+            .map(|(key, _)| key)
+    }
+
     /// The hostname actually queried for an instance: its configured
     /// `alternate`, or the instance key itself.
     pub fn instance_host<'a>(&'a self, key: &'a str) -> &'a str {
@@ -222,15 +244,15 @@ impl AppState {
 
     /// Resolves a login or `id:` reference from the instances' own channel
     /// lists, without asking Twitch. The lists carry no ban status.
-    pub fn known_channel(&self, channel: &str) -> Option<Channel> {
+    pub fn known_channel(&self, platform: Platform, channel: &str) -> Option<Channel> {
+        let caches = self.caches_of(platform);
         if util::USER_ID_REGEX.is_match(channel) {
-            return self
-                .caches
+            return caches
                 .unique_channels
                 .get(util::strip_id_prefix(channel))
                 .map(|entry| entry.clone());
         }
-        self.caches
+        caches
             .instance_channels
             .iter()
             .find_map(|entry| entry.find_login(channel).cloned())
@@ -241,12 +263,11 @@ impl AppState {
     ///
     /// Borrowed from the config rather than cloned: this runs once per
     /// lookup and the keys outlive any single request.
-    pub fn alive_instances(&self) -> Vec<&str> {
-        self.config
-            .justlogs_instances
-            .keys()
+    pub fn alive_instances(&self, platform: Platform) -> Vec<&str> {
+        let caches = self.caches_of(platform);
+        self.instances(platform)
             .filter(|key| {
-                self.caches
+                caches
                     .instance_channels
                     .get(*key)
                     .map(|entry| !entry.is_empty())

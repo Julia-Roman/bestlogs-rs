@@ -9,6 +9,7 @@ use tracing::info;
 
 use crate::http_client;
 use crate::logs::AvailableLogDate;
+use crate::platform::Platform;
 use crate::state::AppState;
 use crate::util::{self, CHANNEL_LINK_REGEX, USER_LINK_REGEX};
 
@@ -103,6 +104,62 @@ pub fn extract_value(raw_url: &str, regex: &Regex) -> Option<String> {
     }
 }
 
+/// The channel and user a Kick mirror URL names, an id as `id:{id}`.
+///
+/// Read from the path's segments and the query's pairs rather than with the
+/// Twitch regexes: a Kick slug has `-` in it and no length worth assuming,
+/// and its instances take a user by name, so a URL may name the channel by
+/// id and the user by login, which a URL-wide id check would get wrong.
+pub fn kick_refs(raw_url: &str) -> (Option<String>, Option<String>) {
+    let formatted = util::format_username(raw_url);
+    let (path, query) = formatted.split_once('?').unwrap_or((&formatted, ""));
+    let named = |name: &str, id: &str, value: &str| -> Option<String> {
+        match name {
+            _ if value.is_empty() => None,
+            _ if name == id => Some(format!("id:{value}")),
+            _ => Some(value.to_string()),
+        }
+    };
+
+    let mut channel = None;
+    let mut user = None;
+    if path.trim_end_matches('/') == "/list" {
+        for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+            match key {
+                "channel" | "channelid" => channel = named(key, "channelid", value),
+                "user" | "userid" => user = named(key, "userid", value),
+                _ => {}
+            }
+        }
+    } else {
+        let mut segments = path.split('/').skip(1);
+        if let (Some(kind), Some(value)) = (segments.next(), segments.next()) {
+            channel = named(kind, "channelid", value);
+        }
+        if let (Some(kind @ ("user" | "userid")), Some(value)) = (segments.next(), segments.next())
+        {
+            user = named(kind, "userid", value);
+        }
+    }
+    (channel, user)
+}
+
+/// A Kick mirror URL with its channel swapped for the resolved id. The user
+/// stays as the request named them.
+fn kick_request_url(raw_url: &str, channel_id: &str) -> String {
+    let rest = raw_url
+        .splitn(4, '/')
+        .nth(3)
+        .map(|rest| format!("/{rest}"))
+        .unwrap_or_else(|| {
+            raw_url
+                .find('?')
+                .map(|at| raw_url[at..].to_string())
+                .unwrap_or_default()
+        });
+    format!("/channelid/{channel_id}{rest}")
+}
+
 pub enum MirrorOutcome {
     /// `get_instance` returned an error (channel/user not found, opted out, ...).
     NotFound {
@@ -137,11 +194,14 @@ pub enum MirrorOutcome {
 /// `channel` and `user` are what `extract_value` pulled out of `raw_url`.
 pub async fn mirror_request(
     state: &Arc<AppState>,
+    platform: Platform,
     raw_url: &str,
     channel: &str,
     user: Option<&str>,
 ) -> MirrorOutcome {
-    let data = crate::logs::instance::get_instance(state, channel, user, false, false, None).await;
+    let data =
+        crate::logs::instance::get_instance(state, platform, channel, user, false, false, None)
+            .await;
 
     if let Some(error) = data.error {
         return MirrorOutcome::NotFound {
@@ -180,7 +240,11 @@ pub async fn mirror_request(
     // Instances whose breaker is open go last rather than being dropped: a
     // tripped instance may still be the only one holding the requested day.
     let mut candidates = candidate_instances(path, ranked, lists);
-    candidates.sort_by_key(|link| state.health.is_tripped(health_host(state, link)));
+    candidates.sort_by_key(|link| {
+        state
+            .health
+            .is_tripped(&platform.health_key(health_host(state, link)))
+    });
     candidates.truncate(MAX_ATTEMPTS);
     if candidates.is_empty() {
         return MirrorOutcome::NotFound {
@@ -199,30 +263,39 @@ pub async fn mirror_request(
         }
     };
 
-    let mut request_url = CHANNEL_LINK_REGEX
-        .replace(raw_url, |caps: &regex::Captures| {
-            format!("channelid{}{channel_id}", &caps[1])
-        })
-        .into_owned();
+    let request_url = match platform {
+        Platform::Kick => kick_request_url(raw_url, &channel_id),
+        Platform::Twitch => {
+            let mut request_url = CHANNEL_LINK_REGEX
+                .replace(raw_url, |caps: &regex::Captures| {
+                    format!("channelid{}{channel_id}", &caps[1])
+                })
+                .into_owned();
 
-    if user.is_some()
-        && let Some(user_info) = &data.request.user
-    {
-        let user_id = user_info.id.clone();
-        request_url = USER_LINK_REGEX
-            .replace(&request_url, |caps: &regex::Captures| {
-                format!("userid{}{user_id}", &caps[1])
-            })
-            .into_owned();
-    }
+            if user.is_some()
+                && let Some(user_info) = &data.request.user
+            {
+                let user_id = user_info.id.clone();
+                request_url = USER_LINK_REGEX
+                    .replace(&request_url, |caps: &regex::Captures| {
+                        format!("userid{}{user_id}", &caps[1])
+                    })
+                    .into_owned();
+            }
+            request_url
+        }
+    };
+    let prefix = platform.path();
 
     let fetch = |instance_link: &str| {
         let request = state
             .http
-            .get(format!("{instance_link}{request_url}"))
+            .get(format!("{instance_link}{prefix}{request_url}"))
             .timeout(http_client::MIRROR_TIMEOUT)
             .send();
-        let host = health_host(state, instance_link).to_string();
+        let host = platform
+            .health_key(health_host(state, instance_link))
+            .into_owned();
         async move { (host, request.await) }
     };
 

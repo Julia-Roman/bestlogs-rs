@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::logs::search;
+use crate::platform::Platform;
 use crate::reload::RELOAD_INTERVAL;
 use crate::state::AppState;
 use crate::twitch::get_info;
@@ -23,6 +24,7 @@ pub async fn meta(State(state): State<Arc<AppState>>) -> Response {
         "version": state.version,
         "commit": state.commit,
         "instances": state.config.justlogs_instances.keys().collect::<Vec<_>>(),
+        "kickInstances": state.instances(Platform::Kick).collect::<Vec<_>>(),
         "umami": umami,
     }))
     .into_response()
@@ -56,10 +58,18 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
                 .instance_channels
                 .get(key)
                 .map_or(0, |entry| entry.len());
-            (
-                key.clone(),
-                json!({ "maintainer": meta.maintainer, "channels": channels, "up": channels > 0 }),
-            )
+            let mut instance =
+                json!({ "maintainer": meta.maintainer, "channels": channels, "up": channels > 0 });
+            if meta.kick {
+                instance["kickChannels"] = json!(
+                    state
+                        .kick
+                        .instance_channels
+                        .get(key)
+                        .map_or(0, |entry| entry.len())
+                );
+            }
+            (key.clone(), instance)
         })
         .collect();
 
@@ -75,6 +85,37 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
 #[derive(Deserialize)]
 pub struct SearchQuery {
     q: Option<String>,
+    /// `kick` searches Kick's channels and `all` both platforms', each
+    /// result then naming its own. Absent, it is Twitch's alone, in the
+    /// shape the route always had.
+    platform: Option<String>,
+}
+
+/// One list out of each platform's results: a login that is the query
+/// itself first, then the two in turn, each in its own order. Ranking them
+/// against each other by length would leave Kick, with a tenth of Twitch's
+/// channels, out of most lists.
+fn merge_platforms(
+    query: &str,
+    results: Vec<(Platform, Vec<crate::logs::Channel>)>,
+) -> Vec<serde_json::Value> {
+    let mut merged: Vec<(bool, usize, Platform, crate::logs::Channel)> = results
+        .into_iter()
+        .flat_map(|(platform, channels)| {
+            channels
+                .into_iter()
+                .enumerate()
+                .map(move |(place, channel)| (&*channel.name != query, place, platform, channel))
+        })
+        .collect();
+    merged.sort_by_key(|&(inexact, place, _, _)| (inexact, place));
+    merged.truncate(search::MAX_RESULTS);
+    merged
+        .into_iter()
+        .map(|(_, _, platform, channel)| {
+            json!({ "name": channel.name, "userID": channel.user_id, "platform": platform.name() })
+        })
+        .collect()
 }
 
 fn bad_request(message: &str) -> Response {
@@ -104,10 +145,25 @@ pub async fn search(
         return bad_request("Search query too long");
     }
 
-    let channels = state
-        .caches
-        .search_index()
-        .search(&query, search::MAX_RESULTS);
+    let find = |platform: Platform| {
+        state
+            .caches_of(platform)
+            .search_index()
+            .search(&query, search::MAX_RESULTS)
+    };
 
-    Json(json!({ "query": query, "channels": channels })).into_response()
+    match params.platform.as_deref() {
+        None | Some("twitch") => {
+            Json(json!({ "query": query, "channels": find(Platform::Twitch) })).into_response()
+        }
+        Some("kick") => {
+            Json(json!({ "query": query, "channels": find(Platform::Kick) })).into_response()
+        }
+        Some("all") => {
+            let results = Platform::ALL.map(|platform| (platform, find(platform)));
+            let channels = merge_platforms(&query, results.into());
+            Json(json!({ "query": query, "channels": channels })).into_response()
+        }
+        Some(_) => bad_request("Unknown platform"),
+    }
 }

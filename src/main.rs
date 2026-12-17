@@ -1,6 +1,7 @@
 mod config;
 mod http_client;
 mod logs;
+mod platform;
 mod reload;
 mod state;
 mod stats;

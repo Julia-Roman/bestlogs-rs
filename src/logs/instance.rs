@@ -7,6 +7,7 @@ use futures::stream::FuturesUnordered;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
 
+use crate::http_client::LIST_TIMEOUT;
 use crate::logs::health::Permit;
 use crate::logs::{AvailableLogDate, Elapsed};
 use crate::platform::Platform;
@@ -463,7 +464,13 @@ async fn get_logs(state: Arc<AppState>, key: String, lookup: Arc<Lookup>) -> Get
     // Only resolved once this instance is actually going to be queried —
     // they allocate, and the two early returns above are the common case.
     let host = state.instance_host(&key);
-    let permit = state.health.permit(&lookup.platform.health_key(host));
+    let permit = match state.health.permit(&lookup.platform.health_key(host)) {
+        // The adaptive timeout drops a slow host so the others can answer
+        // for it. Kick has too few archives for that: a cold `/list` of a
+        // busy channel cut short would read as a channel with no logs.
+        Permit::Fetch(_) if lookup.platform == Platform::Kick => Permit::Fetch(LIST_TIMEOUT),
+        permit => permit,
+    };
     let list_cache_key = format!("logs:list:{key}:id-{}", lookup.channel_id);
     let link = format!("https://{key}");
     let full_link = lookup.channel_link(&key);

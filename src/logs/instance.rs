@@ -158,6 +158,9 @@ struct Lookup {
     force: bool,
     pretty: bool,
     banned: bool,
+    /// How many alive instances list the channel, which is how many could
+    /// answer for one that is slow.
+    carriers: u32,
 }
 
 /// The requested user, as links name them and as an instance is asked for
@@ -466,9 +469,11 @@ async fn get_logs(state: Arc<AppState>, key: String, lookup: Arc<Lookup>) -> Get
     let host = state.instance_host(&key);
     let permit = match state.health.permit(&lookup.platform.health_key(host)) {
         // The adaptive timeout drops a slow host so the others can answer
-        // for it. Kick has too few archives for that: a cold `/list` of a
-        // busy channel cut short would read as a channel with no logs.
-        Permit::Fetch(_) if lookup.platform == Platform::Kick => Permit::Fetch(LIST_TIMEOUT),
+        // for it, which only works while there are others: the fewer
+        // archives carry the channel, the longer each gets, up to the whole
+        // `LIST_TIMEOUT` for the only one. Cut short there, a cold `/list`
+        // of a busy channel would read as a channel with no logs.
+        Permit::Fetch(timeout) => Permit::Fetch(timeout.max(LIST_TIMEOUT / lookup.carriers.max(1))),
         permit => permit,
     };
     let list_cache_key = format!("logs:list:{key}:id-{}", lookup.channel_id);
@@ -646,13 +651,31 @@ pub async fn get_instance(
     let mut user_ranked: Vec<(Ranked, Arc<Vec<AvailableLogDate>>)> = Vec::new();
 
     if error.is_none() {
+        let channel_id = channel_info
+            .as_ref()
+            .map(|info| info.id.clone())
+            .unwrap_or_default();
+        let alive = state.alive_instances(platform);
+        let caches = state.caches_of(platform);
+        // A banned channel is on no list, and every alive instance is asked.
+        let carriers = if banned {
+            alive.len()
+        } else {
+            alive
+                .iter()
+                .filter(|key| {
+                    caches
+                        .instance_channels
+                        .get(**key)
+                        .is_some_and(|entry| entry.contains(&channel_id))
+                })
+                .count()
+        };
         let lookup = Arc::new(Lookup {
             platform,
             channel: channel.clone(),
-            channel_id: channel_info
-                .as_ref()
-                .map(|info| info.id.clone())
-                .unwrap_or_default(),
+            channel_id,
+            carriers: u32::try_from(carriers).unwrap_or(u32::MAX),
             user: user_ref,
             force,
             pretty,
@@ -663,8 +686,7 @@ pub async fn get_instance(
         // below expires is *left running* instead of cancelled: it finishes
         // into the shared cache, and the next request for that channel gets
         // it for free.
-        let mut probes: FuturesUnordered<_> = state
-            .alive_instances(platform)
+        let mut probes: FuturesUnordered<_> = alive
             .into_iter()
             .map(|key| tokio::spawn(get_logs(state.clone(), key.to_string(), lookup.clone())))
             .collect();

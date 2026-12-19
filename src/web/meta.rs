@@ -150,7 +150,7 @@ pub async fn search(
         state
             .caches_of(platform)
             .search_index()
-            .search(&query, search::MAX_RESULTS)
+            .search_spellings(&platform.spellings(&query), search::MAX_RESULTS)
     };
 
     match params.platform.as_deref() {

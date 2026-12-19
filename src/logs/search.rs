@@ -392,6 +392,42 @@ impl SearchIndex {
         self.collect(best.into_sorted_vec().into_iter().map(|(_, index)| index))
     }
 
+    /// `search` over several spellings of one query, merged: the logins
+    /// equal to one first, then the ones starting with one, each spelling's
+    /// results taken in turn.
+    pub fn search_spellings(&self, queries: &[String], limit: usize) -> Vec<Channel> {
+        if let [query] = queries {
+            return self.search(query, limit);
+        }
+        let results: Vec<Vec<Channel>> = queries
+            .iter()
+            .map(|query| self.search(query, limit))
+            .collect();
+        let mut merged: Vec<Channel> = Vec::new();
+        for place in 0..limit {
+            for channel in results.iter().filter_map(|result| result.get(place)) {
+                if !merged.iter().any(|seen| seen.user_id == channel.user_id) {
+                    merged.push(channel.clone());
+                }
+            }
+        }
+        let rank = |channel: &Channel| {
+            if queries.iter().any(|query| *channel.name == **query) {
+                0
+            } else if queries
+                .iter()
+                .any(|query| channel.name.starts_with(query.as_str()))
+            {
+                1
+            } else {
+                2
+            }
+        };
+        merged.sort_by_key(rank);
+        merged.truncate(limit);
+        merged
+    }
+
     fn collect(&self, indices: impl Iterator<Item = usize>) -> Vec<Channel> {
         indices.map(|index| self.channel(index)).collect()
     }

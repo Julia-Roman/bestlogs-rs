@@ -242,6 +242,8 @@ fn links_block<'a>(ranked: impl Iterator<Item = &'a Ranked>) -> LinksBlock {
 pub struct UserProbe {
     pub status: StatusCode,
     pub months: Arc<Vec<AvailableLogDate>>,
+    /// The spelling of a Kick user's login the instance answered for.
+    pub login: Option<Arc<str>>,
 }
 
 /// Outcome of probing a single instance for a channel (and optionally a
@@ -265,6 +267,7 @@ enum GetLogsOutcome {
         channel: Ranked,
         user: Ranked,
         months: Arc<Vec<AvailableLogDate>>,
+        login: Option<Arc<str>>,
     },
 }
 
@@ -322,6 +325,8 @@ async fn fetch_list(
     Ok(Arc::new(body.available_logs))
 }
 
+/// A Kick user named by login is asked for in each spelling of it until one
+/// isn't a 404, since an instance files them under their slug in either.
 async fn fetch_user_status(
     state: &AppState,
     host: &str,
@@ -330,12 +335,29 @@ async fn fetch_user_status(
     timeout: Duration,
 ) -> anyhow::Result<UserProbe> {
     let started = Instant::now();
-    let query = [
-        ("channelid", lookup.channel_id.as_str()),
-        (user.param, user.value.as_str()),
-    ];
-    let response = send_list_probe(state, lookup.platform, host, &query, timeout).await?;
+    let spellings = match user.param {
+        "user" => lookup.platform.spellings(&user.value),
+        _ => vec![user.value.clone()],
+    };
+    let mut answered = None;
+    for spelling in &spellings {
+        let query = [
+            ("channelid", lookup.channel_id.as_str()),
+            (user.param, spelling.as_str()),
+        ];
+        let response = send_list_probe(state, lookup.platform, host, &query, timeout).await?;
+        let found = response.status() != StatusCode::NOT_FOUND;
+        answered = Some((response, spelling));
+        if found {
+            break;
+        }
+    }
+    let Some((response, spelling)) = answered else {
+        anyhow::bail!("{host} was asked for no spelling of {}", user.name);
+    };
     let status = response.status();
+    let login = (lookup.platform == Platform::Kick && user.param == "user")
+        .then(|| Arc::from(spelling.as_str()));
 
     // The body is the same `availableLogs` shape as a channel probe, only
     // by month. A 2xx with a body that doesn't parse still means the user is
@@ -356,6 +378,7 @@ async fn fetch_user_status(
     Ok(UserProbe {
         status,
         months: Arc::new(months),
+        login,
     })
 }
 
@@ -535,11 +558,12 @@ async fn get_logs(state: Arc<AppState>, key: String, lookup: Arc<Lookup>) -> Get
         Some(probe) if probe.status.is_success() => GetLogsOutcome::Available {
             user: Ranked {
                 link: channel.link.clone(),
-                full_link: lookup.user_link(&key, &user.name),
+                full_link: lookup.user_link(&key, probe.login.as_deref().unwrap_or(&user.name)),
                 days: channel.days.clone(),
             },
             channel,
             months: probe.months,
+            login: probe.login,
         },
         _ => GetLogsOutcome::ChannelOnly(channel),
     }
@@ -677,10 +701,11 @@ pub async fn get_instance(
     };
     let lookup = Arc::new(Lookup {
         platform,
-        channel: if banned {
-            format!("id:{}", channel_info.id)
-        } else {
-            channel.to_string()
+        channel: match (banned, platform, channel) {
+            (true, _, _) => format!("id:{}", channel_info.id),
+            // As the instances file it, which may not be how it was typed.
+            (false, Platform::Kick, NameRef::Login(_)) => channel_info.login.clone(),
+            (false, _, _) => channel.to_string(),
         },
         channel_id: channel_info.id.clone(),
         carriers: u32::try_from(carriers).unwrap_or(u32::MAX),
@@ -691,6 +716,9 @@ pub async fn get_instance(
     });
 
     let fanout = fan_out(state, alive, &lookup).await;
+    if let (Some(login), Some(user)) = (&fanout.user_login, &mut request.user) {
+        user.login = login.to_string();
+    }
 
     let outcome = if fanout.channel_ranked.is_empty() && !fanout.opt_outs.is_empty() {
         Err((StatusCode::FORBIDDEN, "User or channel has opted out"))
@@ -741,6 +769,8 @@ struct Fanout {
     opt_outs: Vec<String>,
     channel_ranked: Vec<Ranked>,
     user_ranked: Vec<(Ranked, Arc<Vec<AvailableLogDate>>)>,
+    /// The spelling of a Kick user's login the instances answered for.
+    user_login: Option<Arc<str>>,
 }
 
 /// Probes every alive instance and collects their answers.
@@ -773,7 +803,8 @@ async fn fan_out(state: &Arc<AppState>, alive: Vec<&str>, lookup: &Arc<Lookup>) 
             Some(joined) = probes.next() => {
                 match joined {
                     Ok(GetLogsOutcome::Down) => fanout.down += 1,
-                    Ok(GetLogsOutcome::Available { channel, user, months }) => {
+                    Ok(GetLogsOutcome::Available { channel, user, months, login }) => {
+                        fanout.user_login = fanout.user_login.take().or(login);
                         fanout.channel_ranked.push(channel);
                         fanout.user_ranked.push((user, months));
                     }

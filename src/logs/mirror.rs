@@ -285,6 +285,10 @@ pub async fn mirror_request(
     let channel_id = data.request.channel.as_ref().map_or("", |c| c.id.as_str());
     let user_segment = match (platform, &data.request.user) {
         (Platform::Twitch, Some(user)) if has_user => format!("/userid/{}", user.id),
+        // The spelling of the login the instances answered for.
+        (Platform::Kick, Some(user)) if has_user && !user.login.is_empty() => {
+            format!("/user/{}", user.login)
+        }
         _ => request.user_segment.clone(),
     };
     let request_url = format!("/channelid/{channel_id}{user_segment}{}", request.tail);

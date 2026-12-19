@@ -260,7 +260,8 @@ impl AppState {
     }
 
     /// Resolves a channel from the instances' own channel lists, without
-    /// asking Twitch. The lists carry no ban status.
+    /// asking Twitch, a Kick login in any of its spellings. The lists carry
+    /// no ban status.
     pub fn known_channel(&self, platform: Platform, channel: &NameRef) -> Option<Channel> {
         let caches = self.caches_of(platform);
         match channel {
@@ -268,10 +269,12 @@ impl AppState {
                 .unique_channels
                 .get(id.as_str())
                 .map(|entry| entry.clone()),
-            NameRef::Login(login) => caches
-                .instance_channels
-                .iter()
-                .find_map(|entry| entry.find_login(login).cloned()),
+            NameRef::Login(login) => platform.spellings(login).iter().find_map(|login| {
+                caches
+                    .instance_channels
+                    .iter()
+                    .find_map(|entry| entry.find_login(login).cloned())
+            }),
         }
     }
 

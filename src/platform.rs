@@ -39,6 +39,21 @@ impl Platform {
         }
     }
 
+    /// The logins a Kick login may be filed under, the given one first. Kick
+    /// has turned a username's `_` into `-` for its slug since, but older
+    /// channels and users kept theirs, and people type either.
+    pub fn spellings(self, login: &str) -> Vec<String> {
+        let mut out = vec![login.to_string()];
+        if self == Platform::Kick {
+            for spelling in [login.replace('_', "-"), login.replace('-', "_")] {
+                if !out.contains(&spelling) {
+                    out.push(spelling);
+                }
+            }
+        }
+        out
+    }
+
     /// Validates an already-normalized channel or user reference: `id:` and
     /// digits, or a login. Kick slugs keep the `-` a username's `_` turns
     /// into, and run well past Twitch's 25 characters.

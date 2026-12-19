@@ -11,6 +11,7 @@ use crate::platform::Platform;
 use crate::reload::RELOAD_INTERVAL;
 use crate::state::AppState;
 use crate::twitch::get_info;
+use crate::util::NameRef;
 
 pub async fn meta(State(state): State<Arc<AppState>>) -> Response {
     let umami = state
@@ -31,7 +32,7 @@ pub async fn meta(State(state): State<Arc<AppState>>) -> Response {
 }
 
 pub async fn contact(State(state): State<Arc<AppState>>) -> Response {
-    let creator = match get_info(&state, "ZonianMidian").await {
+    let creator = match get_info(&state, &NameRef::Login("zonianmidian".to_string())).await {
         Ok(info) => {
             json!({ "name": info.name, "login": info.login, "avatar": info.avatar, "id": info.id })
         }

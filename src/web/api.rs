@@ -12,14 +12,13 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::json;
 
-use crate::logs::mirror::{MirrorOutcome, extract_value, kick_refs, mirror_request};
-use crate::logs::{
-    instance::get_instance, namehistory::get_name_history, recent_messages::get_recent_messages,
-};
+use crate::logs::instance::{self, get_instance};
+use crate::logs::mirror::{InvalidMirrorPath, MirrorOutcome, MirrorPath, mirror_request};
+use crate::logs::{namehistory::get_name_history, recent_messages::get_recent_messages};
 use crate::platform::Platform;
 use crate::state::AppState;
 use crate::stats::spawn_stats;
-use crate::util::{self, CHANNEL_LINK_REGEX, USER_LINK_REGEX};
+use crate::util::{self, NameRef};
 
 const X_SOURCE: HeaderName = HeaderName::from_static("x-source");
 
@@ -35,9 +34,8 @@ fn full_url(platform: Platform, uri: &Uri) -> String {
     format!("{}{}", platform.path(), request_url(uri))
 }
 
-fn json_status<T: serde::Serialize>(status: u16, body: T) -> Response {
-    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (code, Json(body)).into_response()
+fn json_status<T: serde::Serialize>(status: StatusCode, body: T) -> Response {
+    (status, Json(body)).into_response()
 }
 
 fn text_status(status: StatusCode, body: impl Into<String>) -> Response {
@@ -128,7 +126,11 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
     }
 
     // Twitch alone decides: its lists are the ones every instance serves.
-    let status = if twitch == 0 { 500 } else { 200 };
+    let status = if twitch == 0 {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::OK
+    };
 
     json_status(
         status,
@@ -160,7 +162,7 @@ pub async fn instances(
     let (count, down) = caches.stats();
 
     json_status(
-        200,
+        StatusCode::OK,
         InstancesBody {
             instances: MapEntries(&caches.instance_channels),
             instances_stats: InstancesStats { count, down },
@@ -186,7 +188,7 @@ pub async fn channels(
     let (count, down) = caches.stats();
 
     json_status(
-        200,
+        StatusCode::OK,
         ChannelsBody {
             channels: MapValues(&caches.unique_channels),
             instances_stats: InstancesStats { count, down },
@@ -196,14 +198,30 @@ pub async fn channels(
 
 #[derive(Debug, Deserialize)]
 pub struct ApiQuery {
-    pretty: Option<String>,
-    plain: Option<String>,
+    #[serde(default, deserialize_with = "util::deserialize_flag")]
+    pretty: bool,
+    #[serde(default, deserialize_with = "util::deserialize_flag")]
+    plain: bool,
 }
 
-fn flag(value: &Option<String>) -> bool {
-    value
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+/// The channel and user a lookup route names, or the error it is rejected
+/// with. The user's error wins when both are invalid, as in the original.
+fn parse_lookup(
+    platform: Platform,
+    channel: &str,
+    user: Option<&str>,
+) -> Result<(NameRef, Option<NameRef>), String> {
+    let user = user
+        .map(|user| {
+            platform
+                .parse_name(user)
+                .ok_or_else(|| format!("Invalid username or user ID: {user}"))
+        })
+        .transpose()?;
+    let channel = platform
+        .parse_name(channel)
+        .ok_or_else(|| format!("Invalid channel or channel ID: {channel}"))?;
+    Ok((channel, user))
 }
 
 /// The Umami event data for a channel (and optional user) lookup.
@@ -235,30 +253,22 @@ async fn api_lookup(
         lookup_stats(&channel, user.as_deref()),
     );
 
-    let mut error = None;
-    if !platform.is_user_or_channel(&channel) {
-        error = Some(format!("Invalid channel or channel ID: {channel}"));
-    }
-    if let Some(user) = &user
-        && !platform.is_user_or_channel(user)
-    {
-        error = Some(format!("Invalid username or user ID: {user}"));
-    }
+    let result = match parse_lookup(platform, &channel, user.as_deref()) {
+        Ok((channel, user)) => {
+            get_instance(
+                &state,
+                platform,
+                &channel,
+                user.as_ref(),
+                false,
+                query.pretty,
+            )
+            .await
+        }
+        Err(error) => instance::rejected(&state, platform, error),
+    };
 
-    let pretty = flag(&query.pretty);
-    let result = get_instance(
-        &state,
-        platform,
-        &channel,
-        user.as_deref(),
-        false,
-        pretty,
-        error,
-    )
-    .await;
-
-    if flag(&query.plain) {
-        let code = StatusCode::from_u16(result.status).unwrap_or(StatusCode::BAD_REQUEST);
+    if query.plain {
         let links = result.links(user.is_some());
         let body = links
             .full_link
@@ -267,7 +277,7 @@ async fn api_lookup(
             .cloned()
             .unwrap_or_default();
 
-        with_source(text_status(code, body), &links.instances)
+        with_source(text_status(result.status, body), &links.instances)
     } else {
         json_status(result.status, result)
     }
@@ -295,9 +305,10 @@ pub async fn api_channel_user(
     api_lookup(state, platform, headers, uri, channel, Some(user), query).await
 }
 
-fn error_redirect(status: u16, message: &str) -> Response {
+fn error_redirect(status: StatusCode, message: &str) -> Response {
     let location = format!(
-        "/error?code={status}&message={}",
+        "/error?code={}&message={}",
+        status.as_u16(),
         urlencoding::encode(message)
     );
     (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
@@ -305,7 +316,8 @@ fn error_redirect(status: u16, message: &str) -> Response {
 
 #[derive(Debug, Deserialize)]
 pub struct RdrQuery {
-    pretty: Option<String>,
+    #[serde(default, deserialize_with = "util::deserialize_flag")]
+    pretty: bool,
 }
 
 async fn rdr_lookup(
@@ -319,24 +331,29 @@ async fn rdr_lookup(
     let channel = util::format_username(&channel_raw);
     let user = user_raw.as_deref().map(util::format_username);
 
-    if !platform.is_user_or_channel(&channel) {
-        return error_redirect(400, &format!("Invalid channel or channel ID: {channel}"));
-    }
-    if let Some(user) = &user
-        && !platform.is_user_or_channel(user)
+    let Some(channel_ref) = platform.parse_name(&channel) else {
+        let message = format!("Invalid channel or channel ID: {channel}");
+        return error_redirect(StatusCode::BAD_REQUEST, &message);
+    };
+    let user_ref = match user
+        .as_deref()
+        .map(|user| (user, platform.parse_name(user)))
     {
-        return error_redirect(400, &format!("Invalid username or user ID: {user}"));
-    }
+        None => None,
+        Some((_, Some(user))) => Some(user),
+        Some((user, None)) => {
+            let message = format!("Invalid username or user ID: {user}");
+            return error_redirect(StatusCode::BAD_REQUEST, &message);
+        }
+    };
 
-    let pretty = flag(&query.pretty);
     let result = get_instance(
         &state,
         platform,
-        &channel,
-        user.as_deref(),
+        &channel_ref,
+        user_ref.as_ref(),
         false,
-        pretty,
-        None,
+        query.pretty,
     )
     .await;
 
@@ -354,7 +371,7 @@ async fn rdr_lookup(
 
     match result.links(user.is_some()).full_link.first().cloned() {
         Some(target) => (StatusCode::FOUND, [(header::LOCATION, target)]).into_response(),
-        None => error_redirect(404, "No channel logs found"),
+        None => error_redirect(StatusCode::NOT_FOUND, "No channel logs found"),
     }
 }
 
@@ -403,7 +420,7 @@ pub async fn namehistory(
             let response = (StatusCode::OK, Json(result.name_history)).into_response();
             with_source(response, &result.source_instances)
         }
-        Err(message) => json_status(400, json!({ "error": message })),
+        Err(message) => json_status(StatusCode::BAD_REQUEST, json!({ "error": message })),
     }
 }
 
@@ -423,11 +440,10 @@ pub async fn recent_messages(
         json!({ "channel": channel.clone() }),
     );
 
-    let result = get_recent_messages(&state, &channel, &query).await;
-    let status = StatusCode::from_u16(result.status).unwrap_or(StatusCode::BAD_REQUEST);
+    let result = get_recent_messages(&state, &channel, &query, uri.query().unwrap_or("")).await;
     let source = result.instance.clone();
 
-    let response = (status, Json(result)).into_response();
+    let response = (result.status, Json(result)).into_response();
     with_source(response, &source)
 }
 
@@ -438,30 +454,18 @@ pub async fn mirror(
     Extension(platform): Extension<Platform>,
     uri: Uri,
 ) -> Response {
-    let raw_url = request_url(&uri);
-    let (channel, user) = match platform {
-        Platform::Twitch => (
-            extract_value(&raw_url, &CHANNEL_LINK_REGEX),
-            extract_value(&raw_url, &USER_LINK_REGEX),
-        ),
-        Platform::Kick => kick_refs(&raw_url),
+    let request = match MirrorPath::parse(platform, &request_url(&uri)) {
+        Ok(request) => request,
+        Err(InvalidMirrorPath::Channel) => {
+            return text_status(StatusCode::NOT_FOUND, "Invalid channel or channel ID");
+        }
+        Err(InvalidMirrorPath::User) => {
+            return text_status(StatusCode::NOT_FOUND, "Invalid username or user ID");
+        }
     };
 
-    let Some(channel) = channel.filter(|channel| platform.is_user_or_channel(channel)) else {
-        return text_status(StatusCode::NOT_FOUND, "Invalid channel or channel ID");
-    };
-    if user
-        .as_deref()
-        .is_some_and(|user| !platform.is_user_or_channel(user))
-    {
-        return text_status(StatusCode::NOT_FOUND, "Invalid username or user ID");
-    }
-
-    match mirror_request(&state, platform, &raw_url, &channel, user.as_deref()).await {
-        MirrorOutcome::NotFound { status, message } => text_status(
-            StatusCode::from_u16(status).unwrap_or(StatusCode::NOT_FOUND),
-            message,
-        ),
+    match mirror_request(&state, platform, &request).await {
+        MirrorOutcome::NotFound { status, message } => text_status(status, message),
         MirrorOutcome::InvalidEndpoint => text_status(StatusCode::BAD_REQUEST, "Invalid endpoint"),
         MirrorOutcome::UpstreamError(err) => text_status(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -477,7 +481,7 @@ pub async fn mirror(
             let content_type =
                 content_type.unwrap_or_else(|| "application/octet-stream".to_string());
             let mut response = Response::new(body);
-            *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+            *response.status_mut() = status;
             if let Ok(value) = content_type.parse() {
                 response.headers_mut().insert(header::CONTENT_TYPE, value);
             }

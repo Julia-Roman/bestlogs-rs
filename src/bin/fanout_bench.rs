@@ -49,6 +49,7 @@ use crate::logs::instance::get_instance;
 use crate::logs::{Channel, channels::InstanceChannels};
 use crate::state::AppState;
 use crate::twitch::TwitchUser;
+use crate::util::NameRef;
 
 const CHANNELS: usize = 4_000;
 /// Share of lookups drawn from the hot 5% of channels; the rest are spread
@@ -499,7 +500,7 @@ async fn main() {
             .caches
             .info_data
             .insert(
-                login.clone(),
+                NameRef::Login(login.clone()),
                 TwitchUser {
                     name: login.clone(),
                     login: login.clone(),
@@ -554,7 +555,7 @@ async fn main() {
                 };
                 let channel = &logins[picked];
                 let user = (rng.below(100) < USER_LOOKUP_SHARE)
-                    .then(|| logins[rng.below(CHANNELS as u64) as usize].clone());
+                    .then(|| NameRef::Login(logins[rng.below(CHANNELS as u64) as usize].clone()));
 
                 let best_days = answerable
                     .iter()
@@ -568,11 +569,10 @@ async fn main() {
                 let result = get_instance(
                     &state,
                     platform::Platform::Twitch,
-                    channel,
-                    user.as_deref(),
+                    &NameRef::Login(channel.clone()),
+                    user.as_ref(),
                     false,
                     false,
-                    None,
                 )
                 .await;
                 samples.push(Sample {
@@ -580,7 +580,7 @@ async fn main() {
                     latency: call.elapsed(),
                     contributing: result.channel_logs.count,
                     down: result.instances_info.down,
-                    status: result.status,
+                    status: result.status.as_u16(),
                     rank_quality: if best_days > 0.0 {
                         result.logged_data.days as f64 / best_days
                     } else {

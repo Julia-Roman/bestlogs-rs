@@ -14,7 +14,7 @@ use crate::logs::search::{SearchIndex, SearchIndexBuilder};
 use crate::logs::{AvailableLogDate, Channel};
 use crate::platform::Platform;
 use crate::twitch::TwitchUser;
-use crate::util;
+use crate::util::{self, NameRef};
 
 /// How long a `/list` (or user-availability) probe result stays cached
 /// between full reloads. Matches how long rustlog itself tells clients to
@@ -57,7 +57,14 @@ fn clamp_weight(bytes: usize) -> u32 {
     bytes.min(u32::MAX as usize) as u32
 }
 
-fn list_weight(key: &str, list: &Arc<Vec<AvailableLogDate>>) -> u32 {
+/// A `/list` probe of one instance for one channel: (instance key, channel id).
+pub type ListKey = (String, String);
+
+/// A user-availability probe: (instance key, channel id, the query parameter
+/// the user is given by, its value).
+pub type UserProbeKey = (String, String, &'static str, String);
+
+fn list_weight(key_bytes: usize, list: &Arc<Vec<AvailableLogDate>>) -> u32 {
     let dates: usize = list
         .iter()
         .map(|date| {
@@ -67,12 +74,12 @@ fn list_weight(key: &str, list: &Arc<Vec<AvailableLogDate>>) -> u32 {
                 + date.day.as_deref().map_or(0, string_weight)
         })
         .sum();
-    clamp_weight(string_weight(key) + dates + ALLOC_OVERHEAD)
+    clamp_weight(key_bytes + dates + ALLOC_OVERHEAD)
 }
 
-fn user_weight(key: &str, user: &TwitchUser) -> u32 {
+fn user_weight(key: &NameRef, user: &TwitchUser) -> u32 {
     clamp_weight(
-        string_weight(key)
+        string_weight(key.value())
             + size_of::<TwitchUser>()
             + string_weight(&user.name)
             + string_weight(&user.login)
@@ -96,11 +103,11 @@ pub struct Caches {
     /// Behind an `Arc` so the ~16 per-request copies of a channel's date
     /// list (one per probed instance, plus the ranked/response copies) are
     /// refcount bumps instead of deep clones of a few thousand `String`s.
-    pub list_data: Cache<String, Arc<Vec<AvailableLogDate>>>,
-    pub status_codes: Cache<String, UserProbe>,
+    pub list_data: Cache<ListKey, Arc<Vec<AvailableLogDate>>>,
+    pub user_probes: Cache<UserProbeKey, UserProbe>,
     /// Unlike the original (which never expires this cache), a TTL is
     /// applied here to avoid unbounded growth over long uptimes.
-    pub info_data: Cache<String, TwitchUser>,
+    pub info_data: Cache<NameRef, TwitchUser>,
 }
 
 impl Caches {
@@ -111,17 +118,27 @@ impl Caches {
             search_index: RwLock::new(Arc::new(SearchIndex::empty())),
             list_data: Cache::builder()
                 .max_capacity(LIST_CACHE_BYTES)
-                .weigher(|key: &String, list: &Arc<Vec<AvailableLogDate>>| list_weight(key, list))
+                .weigher(
+                    |(instance, channel): &ListKey, list: &Arc<Vec<AvailableLogDate>>| {
+                        list_weight(string_weight(instance) + string_weight(channel), list)
+                    },
+                )
                 .time_to_live(LIST_CACHE_TTL)
                 .build(),
-            status_codes: Cache::builder()
+            user_probes: Cache::builder()
                 .max_capacity(STATUS_CACHE_BYTES)
-                .weigher(|key: &String, probe: &UserProbe| list_weight(key, &probe.months))
+                .weigher(
+                    |(instance, channel, _, user): &UserProbeKey, probe: &UserProbe| {
+                        let key_bytes =
+                            string_weight(instance) + string_weight(channel) + string_weight(user);
+                        list_weight(key_bytes, &probe.months)
+                    },
+                )
                 .time_to_live(LIST_CACHE_TTL)
                 .build(),
             info_data: Cache::builder()
                 .max_capacity(INFO_CACHE_BYTES)
-                .weigher(|key: &String, user: &TwitchUser| user_weight(key, user))
+                .weigher(user_weight)
                 .time_to_live(Duration::from_secs(60 * 60))
                 .build(),
         }
@@ -159,7 +176,7 @@ impl Caches {
     /// the derived list/status caches once channel lists are refreshed.
     pub fn clear_derived(&self) {
         self.list_data.invalidate_all();
-        self.status_codes.invalidate_all();
+        self.user_probes.invalidate_all();
     }
 
     /// Port of `checkInstances`: counts entries currently tracked, and how
@@ -242,20 +259,20 @@ impl AppState {
             .unwrap_or(key)
     }
 
-    /// Resolves a login or `id:` reference from the instances' own channel
-    /// lists, without asking Twitch. The lists carry no ban status.
-    pub fn known_channel(&self, platform: Platform, channel: &str) -> Option<Channel> {
+    /// Resolves a channel from the instances' own channel lists, without
+    /// asking Twitch. The lists carry no ban status.
+    pub fn known_channel(&self, platform: Platform, channel: &NameRef) -> Option<Channel> {
         let caches = self.caches_of(platform);
-        if util::USER_ID_REGEX.is_match(channel) {
-            return caches
+        match channel {
+            NameRef::Id(id) => caches
                 .unique_channels
-                .get(util::strip_id_prefix(channel))
-                .map(|entry| entry.clone());
+                .get(id.as_str())
+                .map(|entry| entry.clone()),
+            NameRef::Login(login) => caches
+                .instance_channels
+                .iter()
+                .find_map(|entry| entry.find_login(login).cloned()),
         }
-        caches
-            .instance_channels
-            .iter()
-            .find_map(|entry| entry.find_login(channel).cloned())
     }
 
     /// Instances not currently flagged as down (i.e. with a non-empty last

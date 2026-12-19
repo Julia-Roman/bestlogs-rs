@@ -1,14 +1,6 @@
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
-use regex::Regex;
-
-use crate::util;
-
-/// Kick slugs keep the `-` a username's `_` turns into, and run well past
-/// Twitch's 25 characters.
-static KICK_USER_CHAN_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^[a-z0-9][a-z0-9_-]{0,99}$|^id:([0-9]+)$").unwrap());
+use crate::util::{self, NameRef};
 
 /// Which chat platform a lookup is about. Kick's routes are Twitch's under
 /// `/kick`, here and on the instances that carry Kick logs.
@@ -47,10 +39,23 @@ impl Platform {
         }
     }
 
-    pub fn is_user_or_channel(self, input: &str) -> bool {
-        match self {
-            Platform::Twitch => util::is_user_or_channel(input),
-            Platform::Kick => KICK_USER_CHAN_REGEX.is_match(input),
+    /// Validates an already-normalized channel or user reference: `id:` and
+    /// digits, or a login. Kick slugs keep the `-` a username's `_` turns
+    /// into, and run well past Twitch's 25 characters.
+    pub fn parse_name(self, input: &str) -> Option<NameRef> {
+        if let Some(id) = input.strip_prefix("id:") {
+            return util::is_numeric(id).then(|| NameRef::Id(id.to_string()));
         }
+        let (max_len, dash) = match self {
+            Platform::Twitch => (25, false),
+            Platform::Kick => (100, true),
+        };
+        let bytes = input.as_bytes();
+        let valid = bytes.len() <= max_len
+            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || (dash && b == b'-'));
+        valid.then(|| NameRef::Login(input.to_ascii_lowercase()))
     }
 }

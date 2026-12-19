@@ -98,10 +98,10 @@ commit) before `nix build`/`nix flake check` will pick them up.
     background loops allow `CHANNELS_TIMEOUT` per list, since the largest is tens of MB even compressed, while
     a `?force` reload on the request path keeps the short `RELOAD_TIMEOUT`. The values are
     `logs::channels::InstanceChannels`, not bare `Vec<Channel>`: the lists are enormous and every lookup membership-tests *every* alive
-    instance, so it answers `contains()` by binary search — the vector is kept sorted by login (the common
-    lookup), with a sorted `u32` index alongside it for `id:`-style references. `/instances` therefore
+    instance, so it answers `contains_id()` by binary search over a sorted `u32` index by id, and resolves a
+    login (`find_login()`) by binary search over the vector itself, kept sorted by login. `/instances` therefore
     serializes channels in login order rather than the instance's own; nothing depends on that ordering.
-  - `list_data`/`status_codes`/`info_data` (`moka::future::Cache`, TTL'd): per-channel/user probe results and
+  - `list_data`/`user_probes`/`info_data` (`moka::future::Cache`, TTL'd): per-channel/user probe results and
     Twitch GQL user lookups. These use `try_get_with` so concurrent requests for the same key coalesce into one
     upstream fetch instead of each firing a duplicate; **failed** probes are deliberately never cached (only a
     genuine answer, including a genuinely-empty one, is), so a timeout/5xx self-heals on the next request rather
@@ -128,8 +128,8 @@ commit) before `nix build`/`nix flake check` will pick them up.
   expires, then lets exactly one trial request through. Only transport errors and 5xx count — a 403/404 is an
   answer (an opted-out channel returns one routinely) and must never trip the breaker. A tripped instance still
   contributes whatever is already cached for it; it just stops getting new requests.
-- `logs/mirror.rs` — backs `/list`, `/channel/*`, `/channelid/*`: regex-extracts channel/user from the raw
-  incoming URL, ranks via `get_instance`, rewrites the path to use resolved Twitch IDs, and proxies the request
+- `logs/mirror.rs` — backs `/list`, `/channel/*`, `/channelid/*`: `MirrorPath::parse` reads the channel/user
+  from the URL's segments (or `/list`'s query) for both platforms, ranks via `get_instance`, rewrites the path to use resolved Twitch IDs, and proxies the request
   through. The proxying is hedged: an instance that errors or 5xxs is reported to `health.rs` and replaced by
   the next-ranked one (a 429 or 403 is replaced the same way but not reported, since an instance that refuses us is still up),
   and one that hasn't sent response headers within `MIRROR_HEDGE_DELAY` is kept waiting
@@ -158,11 +158,12 @@ commit) before `nix build`/`nix flake check` will pick them up.
   answer at their own pace, and sharing Twitch's timing would time them out and trip the breaker for both).
   Nothing resolves a Kick user or channel but the instances' channel lists: a channel none lists is a 404, and a
   user goes to the instance as the request named them (`user=` or `userid=`), so `request.user` carries only
-  that. Kick mirror URLs are parsed by segment (`mirror::kick_refs`), not with the Twitch regexes, since a slug
-  has `-` and may be long. There is no Kick `/namehistory` or recent-messages. `/meta/search` takes
+  that. There is no Kick `/namehistory` or recent-messages. `/meta/search` takes
   `platform=kick` or `all`, the latter tagging each result with its platform.
-- `util.rs` — shared regexes. They spell out `[a-z0-9_]` explicitly instead of using the `regex` crate's
-  Unicode-aware `\w`, to match JS's ASCII-only `\w` semantics from the original.
+- `util.rs` — `NameRef`, a channel or user as a request names it (`Login` or `Id`; it displays as the original's
+  `login`/`id:{id}` spelling, which links and error messages repeat back). Requests are validated into one at the
+  edge with `Platform::parse_name` (Twitch: `[a-z0-9][a-z0-9_]{0,24}`; Kick also allows `-`, up to 100), so
+  nothing downstream re-parses `id:` strings.
 
 ### Frontend (`frontend/`)
 

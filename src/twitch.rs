@@ -1,7 +1,8 @@
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use crate::{http_client, state::AppState, util};
+use crate::util::NameRef;
+use crate::{http_client, state::AppState};
 
 const GQL_URL: &str = "https://gql.twitch.tv/gql";
 const GQL_CLIENT_ID: &str = "ue6666qo983tsx6so1t0vnawi233wa";
@@ -42,8 +43,7 @@ pub struct TwitchUser {
     pub banned: bool,
 }
 
-/// Port of `Utils.getInfo`: resolves a login or `id:`-prefixed id via
-/// Twitch's GQL API, cached by the same key shape as the original.
+/// Port of `Utils.getInfo`: resolves a login or id via Twitch's GQL API.
 ///
 /// Uses `try_get_with` so that if several requests ask about the same
 /// channel/user at once (very common — a burst of viewers hitting `/rdr`
@@ -51,23 +51,19 @@ pub struct TwitchUser {
 /// to Twitch; the rest wait on that single in-flight lookup instead of each
 /// firing their own redundant request. A failed lookup is never cached, so
 /// a transient GQL hiccup doesn't poison the result for other callers.
-pub async fn get_info(state: &AppState, user: &str) -> anyhow::Result<TwitchUser> {
-    let cache_key = user.replacen("id:", "id-", 1);
-
+pub async fn get_info(state: &AppState, user: &NameRef) -> anyhow::Result<TwitchUser> {
     state
         .caches
         .info_data
-        .try_get_with(cache_key, fetch_info(state, user))
+        .try_get_with(user.clone(), fetch_info(state, user))
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))
 }
 
-async fn fetch_info(state: &AppState, user: &str) -> anyhow::Result<TwitchUser> {
-    let clean = util::strip_id_prefix(user);
-    let variables = if util::USER_ID_REGEX.is_match(user) {
-        serde_json::json!({ "id": clean })
-    } else {
-        serde_json::json!({ "login": clean })
+async fn fetch_info(state: &AppState, user: &NameRef) -> anyhow::Result<TwitchUser> {
+    let variables = match user {
+        NameRef::Id(id) => serde_json::json!({ "id": id }),
+        NameRef::Login(login) => serde_json::json!({ "login": login }),
     };
 
     let response = state

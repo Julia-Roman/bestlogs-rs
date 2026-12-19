@@ -1,29 +1,20 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use axum::body::Body;
+use axum::http::StatusCode;
 use futures::stream::{FuturesUnordered, StreamExt};
-use regex::Regex;
 use serde::Serialize;
 use tracing::info;
 
 use crate::http_client;
 use crate::logs::AvailableLogDate;
 use crate::state::AppState;
-use crate::util::{self, CHANNEL_LINK_REGEX, USER_LINK_REGEX};
+use crate::util::{self, NameRef};
 
 /// How many instances a single mirror request will ask at most, so one slow
 /// query can't fan out to the whole ranking.
 const MAX_ATTEMPTS: usize = 3;
-
-/// A log request for a specific day (`/channel/{c}/{y}/{m}/{d}`) or month
-/// (`/channel/{c}/user/{u}/{y}/{m}`), in either the name or id form.
-static DATED_PATH_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)^/channel(?:id)?/[^/]+(?:/user(?:id)?/[^/]+)?/([0-9]{4})/([0-9]{1,2})(?:/([0-9]{1,2}))?/?$",
-    )
-    .unwrap()
-});
 
 /// Year, month, day — day 0 for a month entry. Instances don't agree on
 /// zero-padding, so dates are compared numerically rather than as strings.
@@ -55,22 +46,18 @@ fn merge_lists(lists: &[Arc<Vec<AvailableLogDate>>]) -> Vec<AvailableLogDate> {
     merged.into_values().rev().cloned().collect()
 }
 
-/// The instances to try for this path, best first. For a dated path that
-/// is every instance whose list has the date — a month entry (user lists
-/// only go down to the month) covers every day in it — so a day some
-/// instance has is never asked of one that would 404 it. When the path
-/// isn't dated, or nobody lists that date, it is the whole ranking.
+/// The instances to try, best first. For a dated request that is every
+/// instance whose list has the date — a month entry (user lists only go down
+/// to the month) covers every day in it — so a day some instance has is never
+/// asked of one that would 404 it. When the request isn't dated, or nobody
+/// lists that date, it is the whole ranking.
 fn candidate_instances(
-    path: &str,
+    date: Option<(u32, u32, Option<u32>)>,
     instances: &[String],
     lists: &[Arc<Vec<AvailableLogDate>>],
 ) -> Vec<String> {
     let with_date = || -> Option<Vec<String>> {
-        let caps = DATED_PATH_REGEX.captures(path)?;
-        let year: u32 = caps[1].parse().ok()?;
-        let month: u32 = caps[2].parse().ok()?;
-        let day: Option<u32> = caps.get(3).and_then(|d| d.as_str().parse().ok());
-
+        let (year, month, day) = date?;
         let has_date = |list: &Arc<Vec<AvailableLogDate>>| {
             list.iter().filter_map(date_key).any(|(y, m, d)| {
                 y == year && m == month && (d == 0 || day.is_none_or(|day| d == day))
@@ -87,27 +74,117 @@ fn candidate_instances(
     with_date().unwrap_or_else(|| instances.to_vec())
 }
 
-/// Port of `extractValue`: pulls a channel/user token out of the raw mirror
-/// URL, prefixing it with `id:` when that reference is id-style
-/// (`channelid/123`). The original tests the whole URL for `id/<digits>`, so
-/// a login ending in "id" followed by `/2026` turned every reference into a
-/// bogus `id:<login>`; it only got away with it because its Twitch lookup
-/// strips a non-numeric `id:` back off, which this port's validation does not.
-pub fn extract_value(raw_url: &str, regex: &Regex) -> Option<String> {
-    let formatted = util::format_username(raw_url);
-    let captures = regex.captures(&formatted)?;
-    let value = captures.name("value")?.as_str().to_string();
-    if captures.name("id").is_some() && value.bytes().all(|b| b.is_ascii_digit()) {
-        Some(format!("id:{value}"))
-    } else {
-        Some(value)
+pub enum InvalidMirrorPath {
+    Channel,
+    User,
+}
+
+/// A mirrored log URL: `/list?channel=…&user=…`, or
+/// `/channel/{c}[/user/{u}]/…` with either one by id (`channelid`, `userid`).
+pub struct MirrorPath {
+    channel: NameRef,
+    user: Option<NameRef>,
+    /// `/list`, which is answered from the ranking rather than proxied.
+    list: bool,
+    /// Everything after the channel and user segments, query included.
+    tail: String,
+}
+
+impl MirrorPath {
+    /// Accepts an `id` keyword with a login (`/channelid/rubius`) as that
+    /// login, and a plain one with an `id:` value (`/channel/id:123`) as
+    /// that id.
+    pub fn parse(raw_url: &str) -> Result<MirrorPath, InvalidMirrorPath> {
+        let (path, query) = raw_url.split_once('?').unwrap_or((raw_url, ""));
+        let reference = |keyword: &str, value: &str| -> Option<NameRef> {
+            let value = urlencoding::decode(value).unwrap_or(value.into());
+            let value = util::format_username(&value);
+            if keyword.ends_with("id") && util::is_numeric(&value) {
+                return Some(NameRef::Id(value));
+            }
+            util::parse_name(&value)
+        };
+
+        if path.trim_end_matches('/').eq_ignore_ascii_case("/list") {
+            let mut channel = None;
+            let mut user = None;
+            for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+                match key.to_ascii_lowercase().as_str() {
+                    key @ ("channel" | "channelid") => channel = Some(reference(key, value)),
+                    key @ ("user" | "userid") => user = Some(reference(key, value)),
+                    _ => {}
+                }
+            }
+            return Ok(MirrorPath {
+                channel: channel.flatten().ok_or(InvalidMirrorPath::Channel)?,
+                user: user
+                    .map(|user| user.ok_or(InvalidMirrorPath::User))
+                    .transpose()?,
+                list: true,
+                tail: String::new(),
+            });
+        }
+
+        let segments: Vec<&str> = path.splitn(6, '/').collect();
+        let (channel, rest) = match segments.as_slice() {
+            ["", keyword, value, rest @ ..] => {
+                (reference(&keyword.to_ascii_lowercase(), value), rest)
+            }
+            _ => (None, &[][..]),
+        };
+        let channel = channel.ok_or(InvalidMirrorPath::Channel)?;
+
+        let (user, rest) = match rest {
+            [keyword, value, rest @ ..]
+                if matches!(keyword.to_ascii_lowercase().as_str(), "user" | "userid") =>
+            {
+                let user = reference(&keyword.to_ascii_lowercase(), value);
+                let user = user.ok_or(InvalidMirrorPath::User)?;
+                (Some(user), rest)
+            }
+            rest => (None, rest),
+        };
+
+        let mut tail: String = rest.iter().map(|segment| format!("/{segment}")).collect();
+        if let Some((_, query)) = raw_url.split_once('?') {
+            tail.push('?');
+            tail.push_str(query);
+        }
+        Ok(MirrorPath {
+            channel,
+            user,
+            list: false,
+            tail,
+        })
+    }
+
+    /// The year, month and optional day the request is for, when its tail is
+    /// `/{year}/{month}[/{day}]`.
+    fn date(&self) -> Option<(u32, u32, Option<u32>)> {
+        let path = self.tail.split('?').next().unwrap_or_default();
+        let parts: Vec<&str> = path.trim_end_matches('/').split('/').skip(1).collect();
+        let number = |part: &str, max_len: usize| -> Option<u32> {
+            if part.len() > max_len || !util::is_numeric(part) {
+                return None;
+            }
+            part.parse().ok()
+        };
+        let (year, month, day) = match parts.as_slice() {
+            [year, month] => (year, month, None),
+            [year, month, day] => (year, month, Some(number(day, 2)?)),
+            _ => return None,
+        };
+        if year.len() != 4 {
+            return None;
+        }
+        Some((number(year, 4)?, number(month, 2)?, day))
     }
 }
 
 pub enum MirrorOutcome {
     /// `get_instance` returned an error (channel/user not found, opted out, ...).
     NotFound {
-        status: u16,
+        status: StatusCode,
         message: String,
     },
     /// The upstream endpoint responded with an HTML page instead of API data.
@@ -119,7 +196,7 @@ pub enum MirrorOutcome {
     /// number of concurrent mirror requests times the largest log a client
     /// could ask for. Nothing here needs the whole body in memory.
     Proxied {
-        status: u16,
+        status: StatusCode,
         content_type: Option<String>,
         content_length: Option<u64>,
         body: Body,
@@ -128,21 +205,20 @@ pub enum MirrorOutcome {
     UpstreamError(String),
 }
 
-/// Port of `logsApi`: resolves the best instance for the channel/user
-/// embedded in the URL, rewrites the path to use resolved Twitch ids, and
-/// proxies the request through to that instance — bringing in the next one
-/// in the ranking when it errors, 5xxs or is slow to start answering.
-/// `/list` is the exception: it is answered locally with the union of every
-/// instance's dates.
-///
-/// `channel` and `user` are what `extract_value` pulled out of `raw_url`.
-pub async fn mirror_request(
-    state: &Arc<AppState>,
-    raw_url: &str,
-    channel: &str,
-    user: Option<&str>,
-) -> MirrorOutcome {
-    let data = crate::logs::instance::get_instance(state, channel, user, false, false, None).await;
+/// Port of `logsApi`: resolves the best instance for the channel/user the
+/// URL names, rewrites the path to use resolved ids, and proxies the request
+/// through to that instance — bringing in the next one in the ranking when it
+/// errors, 5xxs or is slow to start answering. `/list` is the exception: it is
+/// answered locally with the union of every instance's dates.
+pub async fn mirror_request(state: &Arc<AppState>, request: &MirrorPath) -> MirrorOutcome {
+    let data = crate::logs::instance::get_instance(
+        state,
+        &request.channel,
+        request.user.as_ref(),
+        false,
+        false,
+    )
+    .await;
 
     if let Some(error) = data.error {
         return MirrorOutcome::NotFound {
@@ -151,9 +227,9 @@ pub async fn mirror_request(
         };
     }
 
-    let path = raw_url.split('?').next().unwrap_or(raw_url);
-    let ranked = &data.links(user.is_some()).instances;
-    let lists = if user.is_some() {
+    let has_user = request.user.is_some();
+    let ranked = &data.links(has_user).instances;
+    let lists = if has_user {
         &data.user_lists
     } else {
         &data.channel_lists
@@ -161,7 +237,7 @@ pub async fn mirror_request(
 
     let source = ranked.clone();
 
-    if path.eq_ignore_ascii_case("/list") {
+    if request.list {
         let body = ListBody {
             available_logs: merge_lists(lists),
         };
@@ -170,7 +246,7 @@ pub async fn mirror_request(
             Err(err) => return MirrorOutcome::UpstreamError(err.to_string()),
         };
         return MirrorOutcome::Proxied {
-            status: 200,
+            status: StatusCode::OK,
             content_type: Some("application/json".to_string()),
             content_length: Some(body.len() as u64),
             body: Body::from(body),
@@ -180,42 +256,24 @@ pub async fn mirror_request(
 
     // Instances whose breaker is open go last rather than being dropped: a
     // tripped instance may still be the only one holding the requested day.
-    let mut candidates = candidate_instances(path, ranked, lists);
+    let mut candidates = candidate_instances(request.date(), ranked, lists);
     candidates.sort_by_key(|link| state.health.is_tripped(health_host(state, link)));
     candidates.truncate(MAX_ATTEMPTS);
     if candidates.is_empty() {
         return MirrorOutcome::NotFound {
-            status: 404,
+            status: StatusCode::NOT_FOUND,
             message: "No channel logs found".to_string(),
         };
     }
 
-    let channel_id = match &data.request.channel {
-        Some(c) => c.id.clone(),
-        None => {
-            return MirrorOutcome::NotFound {
-                status: 404,
-                message: "Invalid channel".to_string(),
-            };
-        }
+    // Both are set whenever `get_instance` answered without an error.
+    let channel_id = data.request.channel.as_ref().map_or("", |c| c.id.as_str());
+    let user_segment = match &data.request.user {
+        Some(user) if has_user => format!("/userid/{}", user.id),
+        _ => String::new(),
     };
-
-    let mut request_url = CHANNEL_LINK_REGEX
-        .replace(raw_url, |caps: &regex::Captures| {
-            format!("{}channelid{}{channel_id}", &caps["start"], &caps["sep"])
-        })
-        .into_owned();
-
-    if user.is_some()
-        && let Some(user_info) = &data.request.user
-    {
-        let user_id = user_info.id.clone();
-        request_url = USER_LINK_REGEX
-            .replace(&request_url, |caps: &regex::Captures| {
-                format!("{}userid{}{user_id}", &caps["start"], &caps["sep"])
-            })
-            .into_owned();
-    }
+    let request_url = format!("/channelid/{channel_id}{user_segment}{}", request.tail);
+    let path = request_url.split('?').next().unwrap_or_default();
 
     let fetch = |instance_link: &str| {
         let request = state
@@ -308,7 +366,7 @@ pub async fn mirror_request(
 }
 
 fn proxied(response: reqwest::Response, source: Vec<String>) -> MirrorOutcome {
-    let status = response.status().as_u16();
+    let status = response.status();
     let content_length = response.content_length();
     let content_type = response
         .headers()

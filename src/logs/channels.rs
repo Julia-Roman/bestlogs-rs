@@ -9,10 +9,9 @@ use super::Channel;
 /// are enormous, so an O(n) membership test costs a string comparison per
 /// listed channel on every request.
 ///
-/// `channels` is held sorted by login, which is what the overwhelming
-/// majority of lookups search by — that path is a direct binary search with
-/// no indirection. Only an `id:`-style reference needs `by_id`, which costs
-/// 4 bytes per channel.
+/// `channels` is held sorted by login, for resolving a channel a request
+/// names by login; `by_id` orders it by id, which is what membership is
+/// tested by, at 4 bytes per channel.
 pub struct InstanceChannels {
     channels: Vec<Channel>,
     by_id: Vec<u32>,
@@ -41,18 +40,10 @@ impl InstanceChannels {
         }
     }
 
-    /// Whether any channel here matches `value` as either a login or a
-    /// Twitch user id — the same either/or test the linear scan did, since
-    /// callers pass an already-`id:`-stripped token that can legitimately be
-    /// a numeric login.
-    pub fn contains(&self, value: &str) -> bool {
-        self.channels
-            .binary_search_by(|c| c.name.as_ref().cmp(value))
+    pub fn contains_id(&self, id: &str) -> bool {
+        self.by_id
+            .binary_search_by(|&i| self.channels[i as usize].user_id.as_ref().cmp(id))
             .is_ok()
-            || self
-                .by_id
-                .binary_search_by(|&i| self.channels[i as usize].user_id.as_ref().cmp(value))
-                .is_ok()
     }
 
     pub fn find_login(&self, login: &str) -> Option<&Channel> {

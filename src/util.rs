@@ -1,29 +1,66 @@
-use regex::Regex;
-use std::sync::LazyLock;
+use std::fmt;
 
-// JS `\w` is ASCII-only, so these are spelled out explicitly rather than
-// using regex's (Unicode-aware) `\w`.
-pub static USER_CHAN_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^[a-z0-9][a-z0-9_]{0,24}$|^id:([0-9]+)$").unwrap());
+use axum::http::StatusCode;
+use serde::{Deserialize, Deserializer, Serializer};
 
-pub static USER_ID_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^id:([0-9]+)$").unwrap());
+/// A channel or user as a request names it: by login, or as `id:{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NameRef {
+    Login(String),
+    Id(String),
+}
 
-pub static TMI_SENT_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"tmi-sent-ts=(\d+)(;|\s:)").unwrap());
+impl NameRef {
+    /// The login or the bare id.
+    pub fn value(&self) -> &str {
+        match self {
+            NameRef::Login(login) => login,
+            NameRef::Id(id) => id,
+        }
+    }
+}
 
-// Unlike the original, the keyword must start a path segment or query key:
-// otherwise a channel like `poweruser` in `/channel/poweruser/2026/12` reads
-// as user `2026`.
-pub static CHANNEL_LINK_REGEX: LazyLock<Regex> = LazyLock::new(|| link_regex("channel"));
+/// The original's spelling, which links and error messages repeat back.
+impl fmt::Display for NameRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NameRef::Login(login) => f.write_str(login),
+            NameRef::Id(id) => write!(f, "id:{id}"),
+        }
+    }
+}
 
-pub static USER_LINK_REGEX: LazyLock<Regex> = LazyLock::new(|| link_regex("user"));
+/// Validates an already-normalized channel or user reference: `id:` and
+/// digits, or a Twitch login.
+pub fn parse_name(input: &str) -> Option<NameRef> {
+    if let Some(id) = input.strip_prefix("id:") {
+        return is_numeric(id).then(|| NameRef::Id(id.to_string()));
+    }
+    let bytes = input.as_bytes();
+    let valid = bytes.len() <= 25
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
+    valid.then(|| NameRef::Login(input.to_ascii_lowercase()))
+}
 
-fn link_regex(keyword: &str) -> Regex {
-    Regex::new(&format!(
-        r"(?i)(?P<start>^|[/?&]){keyword}(?P<id>id)?(?P<sep>[/=])(?P<value>[a-z0-9][a-z0-9_]{{0,24}})"
-    ))
-    .unwrap()
+pub fn is_numeric(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Query flags count as set only when they are `true`, case aside, as in the
+/// original.
+pub fn deserialize_flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.is_some_and(|value| value.eq_ignore_ascii_case("true")))
+}
+
+pub fn serialize_status<S: Serializer>(
+    status: &StatusCode,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u16(status.as_u16())
 }
 
 /// Path/query params reaching here are already percent-decoded by axum's
@@ -35,14 +72,6 @@ pub fn format_username(input: &str) -> String {
         .filter(|c| !matches!(c, '@' | '#' | ','))
         .collect::<String>()
         .to_lowercase()
-}
-
-pub fn is_user_or_channel(input: &str) -> bool {
-    USER_CHAN_REGEX.is_match(input)
-}
-
-pub fn strip_id_prefix(input: &str) -> &str {
-    input.strip_prefix("id:").unwrap_or(input)
 }
 
 pub fn now_ms() -> i64 {

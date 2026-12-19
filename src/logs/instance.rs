@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
 
@@ -11,8 +11,9 @@ use crate::logs::health::Permit;
 use crate::logs::{AvailableLogDate, Elapsed};
 use crate::reload;
 use crate::state::AppState;
+use crate::state::{ListKey, UserProbeKey};
 use crate::twitch::TwitchUser;
-use crate::util;
+use crate::util::{self, NameRef};
 
 /// How much longer the fan-out keeps collecting once it has an answer worth
 /// returning.
@@ -113,7 +114,8 @@ pub struct InstancesInfo {
 #[serde(rename_all = "camelCase")]
 pub struct InstanceResult {
     pub error: Option<String>,
-    pub status: u16,
+    #[serde(serialize_with = "util::serialize_status")]
+    pub status: StatusCode,
     pub instances_info: InstancesInfo,
     pub request: RequestInfo,
     pub available: Available,
@@ -201,7 +203,7 @@ fn links_block<'a>(ranked: impl Iterator<Item = &'a Ranked>) -> LinksBlock {
 /// has logs for when it was a 2xx.
 #[derive(Clone)]
 pub struct UserProbe {
-    pub status: u16,
+    pub status: StatusCode,
     pub months: Arc<Vec<AvailableLogDate>>,
 }
 
@@ -305,7 +307,7 @@ async fn fetch_user_status(
 
     state.health.record_success(host, started.elapsed());
     Ok(UserProbe {
-        status: status.as_u16(),
+        status,
         months: Arc::new(months),
     })
 }
@@ -319,7 +321,7 @@ async fn cached_list(
     state: &AppState,
     host: &str,
     lookup: &Lookup,
-    cache_key: String,
+    cache_key: ListKey,
     permit: Permit,
 ) -> Option<Arc<Vec<AvailableLogDate>>> {
     let timeout = match permit {
@@ -366,12 +368,12 @@ async fn cached_status(
     host: &str,
     lookup: &Lookup,
     (user, user_id): (&str, &str),
-    cache_key: String,
+    cache_key: UserProbeKey,
     permit: Permit,
 ) -> Option<UserProbe> {
     let timeout = match permit {
         Permit::Fetch(timeout) => timeout,
-        Permit::CachedOnly => return state.caches.status_codes.get(&cache_key).await,
+        Permit::CachedOnly => return state.caches.user_probes.get(&cache_key).await,
     };
 
     let fetch = fetch_user_status(state, host, &lookup.channel_id, user_id, timeout);
@@ -380,14 +382,14 @@ async fn cached_status(
         let resolved = fetch.await.ok()?;
         state
             .caches
-            .status_codes
+            .user_probes
             .insert(cache_key, resolved.clone())
             .await;
         Some(resolved)
     } else {
         match state
             .caches
-            .status_codes
+            .user_probes
             .try_get_with(cache_key, fetch)
             .await
         {
@@ -423,7 +425,7 @@ async fn get_logs(state: Arc<AppState>, key: String, lookup: Arc<Lookup>) -> Get
     // `.await` below, so it can't hold a shard lock against `reload`'s
     // writes. See `logs/channels.rs` for how the entry is ordered.
     let (channel_known, instance_down) = match state.caches.instance_channels.get(&key) {
-        Some(entry) => (entry.contains(&lookup.channel_id), entry.is_empty()),
+        Some(entry) => (entry.contains_id(&lookup.channel_id), entry.is_empty()),
         // Not loaded yet: matches the previous `unwrap_or_default()` empty
         // list — nothing known, and reported down for a banned-channel lookup.
         None => (false, true),
@@ -440,7 +442,7 @@ async fn get_logs(state: Arc<AppState>, key: String, lookup: Arc<Lookup>) -> Get
     // they allocate, and the two early returns above are the common case.
     let host = state.instance_host(&key);
     let permit = state.health.permit(host);
-    let list_cache_key = format!("logs:list:{key}:id-{}", lookup.channel_id);
+    let list_cache_key = (key.clone(), lookup.channel_id.clone());
     let link = format!("https://{key}");
     let full_link = lookup.channel_link(&key);
 
@@ -455,7 +457,12 @@ async fn get_logs(state: Arc<AppState>, key: String, lookup: Arc<Lookup>) -> Get
         };
     };
 
-    let status_cache_key = format!("logs:instance:{key}:id-{}:id-{user_id}", lookup.channel_id);
+    let status_cache_key = (
+        key.clone(),
+        lookup.channel_id.clone(),
+        "userid",
+        user_id.clone(),
+    );
 
     // The day list and the user-availability probe are independent GETs to
     // the same host, so issue them together. Run sequentially, a cold user
@@ -483,8 +490,10 @@ async fn get_logs(state: Arc<AppState>, key: String, lookup: Arc<Lookup>) -> Get
     };
 
     match probe {
-        Some(probe) if probe.status == 403 => GetLogsOutcome::OptedOut { link: channel.link },
-        Some(probe) if probe.status / 100 == 2 => GetLogsOutcome::Available {
+        Some(probe) if probe.status == StatusCode::FORBIDDEN => {
+            GetLogsOutcome::OptedOut { link: channel.link }
+        }
+        Some(probe) if probe.status.is_success() => GetLogsOutcome::Available {
             user: Ranked {
                 link: channel.link.clone(),
                 full_link: lookup.user_link(&key, user),
@@ -503,23 +512,12 @@ async fn get_logs(state: Arc<AppState>, key: String, lookup: Arc<Lookup>) -> Get
 /// original.
 pub async fn get_instance(
     state: &Arc<AppState>,
-    channel: &str,
-    user: Option<&str>,
+    channel: &NameRef,
+    user: Option<&NameRef>,
     force: bool,
     pretty: bool,
-    pre_error: Option<String>,
 ) -> InstanceResult {
     let start = Instant::now();
-    let mut error = pre_error;
-    let mut status: u16 = 200;
-    let mut down_sites = 0usize;
-    let mut abandoned = 0usize;
-
-    let mut request = RequestInfo {
-        channel: None,
-        user: None,
-        forced: force,
-    };
 
     if force {
         reload::load_instance_channels(state, false, crate::http_client::RELOAD_TIMEOUT).await;
@@ -546,204 +544,263 @@ pub async fn get_instance(
         },
         async {
             match user {
-                Some(u) => Some(crate::twitch::get_info(state, u).await),
+                Some(u) => crate::twitch::get_info(state, u).await.ok(),
                 None => None,
             }
         }
     );
 
-    let mut channel = channel.to_string();
-    let mut banned = false;
-    if let Some(info) = &channel_info {
-        request.channel = Some(info.clone());
-        banned = info.banned;
-        if info.banned {
-            channel = format!("id:{}", info.id);
+    let request = RequestInfo {
+        channel: channel_info.clone(),
+        user: user_info.as_ref().map(Into::into),
+        forced: force,
+    };
+
+    // A missing user is the error reported even when the channel is missing
+    // too, as in the original.
+    let error = match (user, &user_info) {
+        (Some(user), None) => Some(format!("The user does not exist: {user}")),
+        _ => None,
+    };
+    let channel_info = match (channel_info, error) {
+        (Some(info), None) => info,
+        (_, error) => {
+            let error = error.unwrap_or_else(|| format!("The channel does not exist: {channel}"));
+            return Fanout::default().into_result(
+                state,
+                start,
+                request,
+                Err((StatusCode::NOT_FOUND, error)),
+            );
         }
+    };
+
+    // The requested user's link name and id; probed by id like the channel.
+    let user_ref = user.zip(user_info).map(|(user, info)| {
+        let name = if info.banned {
+            format!("id:{}", info.id)
+        } else {
+            user.to_string()
+        };
+        (name, info.id)
+    });
+
+    let banned = channel_info.banned;
+    let label = match &user_ref {
+        Some((name, _)) => format!("{channel} - User: {name}"),
+        None => channel.to_string(),
+    };
+
+    let lookup = Arc::new(Lookup {
+        channel: if banned {
+            format!("id:{}", channel_info.id)
+        } else {
+            channel.to_string()
+        },
+        channel_id: channel_info.id.clone(),
+        user: user_ref,
+        force,
+        pretty,
+        banned,
+    });
+
+    let fanout = fan_out(state, &lookup).await;
+
+    let outcome = if fanout.channel_ranked.is_empty() && !fanout.opt_outs.is_empty() {
+        Err((StatusCode::FORBIDDEN, "User or channel has opted out"))
+    } else if fanout.channel_ranked.is_empty() {
+        Err((StatusCode::NOT_FOUND, "No channel logs found"))
+    } else if fanout.user_ranked.is_empty() && lookup.user.is_some() {
+        Err((StatusCode::NOT_FOUND, "No user logs found"))
     } else {
-        error = Some(format!("The channel does not exist: {channel}"));
-    }
+        Ok(())
+    };
 
-    let mut resolved_user: Option<String> = user.map(str::to_string);
-    if let Some(user) = user {
-        match user_info {
-            Some(Ok(info)) => {
-                request.user = Some((&info).into());
-                if info.banned {
-                    resolved_user = Some(format!("id:{}", info.id));
-                }
-            }
-            _ => {
-                error = Some(format!("The user does not exist: {user}"));
-            }
-        }
-    }
-
-    let mut opt_outs: Vec<String> = Vec::new();
-    let mut channel_ranked: Vec<Ranked> = Vec::new();
-    let mut user_ranked: Vec<(Ranked, Arc<Vec<AvailableLogDate>>)> = Vec::new();
-
-    if error.is_none() {
-        let lookup = Arc::new(Lookup {
-            channel: channel.clone(),
-            channel_id: channel_info
-                .as_ref()
-                .map(|info| info.id.clone())
-                .unwrap_or_default(),
-            user: resolved_user
-                .clone()
-                .zip(request.user.as_ref().map(|info| info.id.clone())),
-            force,
-            pretty,
-            banned,
-        });
-        // Each instance is probed on its own task rather than as one big
-        // `join_all`, so a probe that is still running when the deadline
-        // below expires is *left running* instead of cancelled: it finishes
-        // into the shared cache, and the next request for that channel gets
-        // it for free.
-        let mut probes: FuturesUnordered<_> = state
-            .alive_instances()
-            .into_iter()
-            .map(|key| tokio::spawn(get_logs(state.clone(), key.to_string(), lookup.clone())))
-            .collect();
-
-        // Until the request has an answer worth returning, the wait is bounded
-        // by the hard deadline; from that point on it is bounded by the grace
-        // window instead. A forced refresh is an explicit "go get me fresh
-        // data" and never arms the grace window, so it waits for everything.
-        let started_at = tokio::time::Instant::now();
-        let soft_deadline = started_at + FANOUT_SOFT_DEADLINE;
-        let mut deadline = Box::pin(tokio::time::sleep_until(started_at + FANOUT_HARD_DEADLINE));
-        let mut grace_armed = force;
-
-        while !probes.is_empty() {
-            tokio::select! {
-                biased;
-
-                Some(joined) = probes.next() => {
-                    match joined {
-                        Ok(GetLogsOutcome::Down) => down_sites += 1,
-                        Ok(GetLogsOutcome::Available { channel, user, months }) => {
-                            channel_ranked.push(channel);
-                            user_ranked.push((user, months));
-                        }
-                        Ok(GetLogsOutcome::ChannelOnly(channel)) => channel_ranked.push(channel),
-                        Ok(GetLogsOutcome::ChannelNotFound) => {}
-                        Ok(GetLogsOutcome::OptedOut { link }) => opt_outs.push(link),
-                        Err(err) => {
-                            down_sites += 1;
-                            error!("[Logs] Instance probe failed: {err}");
-                        }
-                    }
-                }
-                _ = &mut deadline => break,
-            }
-
-            // Cutting the fan-out short is only worth it once there is an
-            // answer to the question that was actually asked: for a user
-            // lookup, channel logs alone would still report "no user logs
-            // found" while a slow instance was about to say otherwise.
-            let answered =
-                !channel_ranked.is_empty() && (resolved_user.is_none() || !user_ranked.is_empty());
-            if answered && !grace_armed {
-                grace_armed = true;
-                deadline
-                    .as_mut()
-                    .reset((tokio::time::Instant::now() + FANOUT_RESULT_GRACE).min(soft_deadline));
-            }
-        }
-
-        // Stragglers count as down for this request only — they are still
-        // running, and whatever they return lands in the cache.
-        abandoned = probes.len();
-        down_sites += abandoned;
-
-        channel_ranked.sort_by_key(|entry| std::cmp::Reverse(entry.days.len()));
-        user_ranked.sort_by_key(|(entry, _)| std::cmp::Reverse(entry.days.len()));
-
-        if !opt_outs.is_empty() && channel_ranked.is_empty() {
-            error = Some("User or channel has opted out".to_string());
-            status = 403;
-        } else if channel_ranked.is_empty() {
-            error = Some("No channel logs found".to_string());
-            status = 404;
-        } else if user_ranked.is_empty() && resolved_user.is_some() {
-            error = Some("No user logs found".to_string());
-            status = 404;
-        }
-    } else {
-        status = 404;
-    }
-
-    let channel_list = channel_ranked
-        .first()
-        .map(|entry| entry.days.clone())
-        .unwrap_or_default();
-
-    if let Some(info) = &channel_info
-        && info.banned
-        && !channel_ranked.is_empty()
-    {
-        let user_id: std::sync::Arc<str> = info.id.as_str().into();
+    if banned && !fanout.channel_ranked.is_empty() {
+        let user_id: Arc<str> = channel_info.id.as_str().into();
         state.caches.unique_channels.insert(
             user_id.clone(),
             crate::logs::Channel {
-                name: info.login.as_str().into(),
+                name: channel_info.login.as_str().into(),
                 user_id,
             },
         );
     }
 
     info!(
-        "[Logs] Channel: {channel}{} | {:.2}ms{}",
-        resolved_user
-            .as_ref()
-            .map(|u| format!(" - User: {u}"))
-            .unwrap_or_default(),
+        "[Logs] Channel: {label} | {:.2}ms{}",
         start.elapsed().as_secs_f64() * 1000.0,
-        if abandoned > 0 {
-            format!(" | answered without {abandoned} slow instance(s)")
+        if fanout.abandoned > 0 {
+            format!(" | answered without {} slow instance(s)", fanout.abandoned)
         } else {
             String::new()
         }
     );
 
-    let last_updated_ms = state.last_updated_ms();
-    let since = channel_list.last().cloned();
-    let days = channel_list.len();
-    let channel_logs = links_block(channel_ranked.iter());
-    let user_logs = links_block(user_ranked.iter().map(|(entry, _)| entry));
+    let outcome = outcome.map_err(|(status, error)| (status, error.to_string()));
+    fanout.into_result(state, start, request, outcome)
+}
 
-    InstanceResult {
-        error,
-        status,
-        instances_info: InstancesInfo {
-            count: state.config.justlogs_instances.len(),
-            down: down_sites,
-        },
-        request,
-        available: Available {
-            user: user_logs.count > 0,
-            channel: channel_logs.count > 0,
-        },
-        logged_data: LoggedData {
-            list: channel_list,
-            days,
-            since,
-        },
-        user_logs,
-        channel_logs,
-        opted_out: OptedOut {
-            count: opt_outs.len(),
-            instances: opt_outs,
-        },
-        last_updated: LastUpdated {
-            unix: last_updated_ms / 1000,
-            utc: util::to_utc_string(last_updated_ms),
-        },
-        elapsed: Elapsed::since(start),
-        channel_lists: channel_ranked.into_iter().map(|entry| entry.days).collect(),
-        user_lists: user_ranked.into_iter().map(|(_, months)| months).collect(),
+/// What the fan-out collected, ranked best first.
+#[derive(Default)]
+struct Fanout {
+    down: usize,
+    /// Probes still running when the fan-out answered.
+    abandoned: usize,
+    opt_outs: Vec<String>,
+    channel_ranked: Vec<Ranked>,
+    user_ranked: Vec<(Ranked, Arc<Vec<AvailableLogDate>>)>,
+}
+
+/// Probes every alive instance and collects their answers.
+async fn fan_out(state: &Arc<AppState>, lookup: &Arc<Lookup>) -> Fanout {
+    let mut fanout = Fanout::default();
+
+    // Each instance is probed on its own task rather than as one big
+    // `join_all`, so a probe that is still running when the deadline
+    // below expires is *left running* instead of cancelled: it finishes
+    // into the shared cache, and the next request for that channel gets
+    // it for free.
+    let mut probes: FuturesUnordered<_> = state
+        .alive_instances()
+        .into_iter()
+        .map(|key| tokio::spawn(get_logs(state.clone(), key.to_string(), lookup.clone())))
+        .collect();
+
+    // Until the request has an answer worth returning, the wait is bounded
+    // by the hard deadline; from that point on it is bounded by the grace
+    // window instead. A forced refresh is an explicit "go get me fresh
+    // data" and never arms the grace window, so it waits for everything.
+    let started_at = tokio::time::Instant::now();
+    let soft_deadline = started_at + FANOUT_SOFT_DEADLINE;
+    let mut deadline = Box::pin(tokio::time::sleep_until(started_at + FANOUT_HARD_DEADLINE));
+    let mut grace_armed = lookup.force;
+
+    while !probes.is_empty() {
+        tokio::select! {
+            biased;
+
+            Some(joined) = probes.next() => {
+                match joined {
+                    Ok(GetLogsOutcome::Down) => fanout.down += 1,
+                    Ok(GetLogsOutcome::Available { channel, user, months }) => {
+                        fanout.channel_ranked.push(channel);
+                        fanout.user_ranked.push((user, months));
+                    }
+                    Ok(GetLogsOutcome::ChannelOnly(channel)) => fanout.channel_ranked.push(channel),
+                    Ok(GetLogsOutcome::ChannelNotFound) => {}
+                    Ok(GetLogsOutcome::OptedOut { link }) => fanout.opt_outs.push(link),
+                    Err(err) => {
+                        fanout.down += 1;
+                        error!("[Logs] Instance probe failed: {err}");
+                    }
+                }
+            }
+            _ = &mut deadline => break,
+        }
+
+        // Cutting the fan-out short is only worth it once there is an
+        // answer to the question that was actually asked: for a user
+        // lookup, channel logs alone would still report "no user logs
+        // found" while a slow instance was about to say otherwise.
+        let answered = !fanout.channel_ranked.is_empty()
+            && (lookup.user.is_none() || !fanout.user_ranked.is_empty());
+        if answered && !grace_armed {
+            grace_armed = true;
+            deadline
+                .as_mut()
+                .reset((tokio::time::Instant::now() + FANOUT_RESULT_GRACE).min(soft_deadline));
+        }
     }
+
+    // Stragglers count as down for this request only — they are still
+    // running, and whatever they return lands in the cache.
+    fanout.abandoned = probes.len();
+    fanout.down += fanout.abandoned;
+
+    fanout
+        .channel_ranked
+        .sort_by_key(|entry| std::cmp::Reverse(entry.days.len()));
+    fanout
+        .user_ranked
+        .sort_by_key(|(entry, _)| std::cmp::Reverse(entry.days.len()));
+    fanout
+}
+
+impl Fanout {
+    fn into_result(
+        self,
+        state: &AppState,
+        start: Instant,
+        request: RequestInfo,
+        outcome: Result<(), (StatusCode, String)>,
+    ) -> InstanceResult {
+        let (status, error) = match outcome {
+            Ok(()) => (StatusCode::OK, None),
+            Err((status, error)) => (status, Some(error)),
+        };
+        let channel_list = self
+            .channel_ranked
+            .first()
+            .map(|entry| entry.days.clone())
+            .unwrap_or_default();
+        let last_updated_ms = state.last_updated_ms();
+        let channel_logs = links_block(self.channel_ranked.iter());
+        let user_logs = links_block(self.user_ranked.iter().map(|(entry, _)| entry));
+
+        InstanceResult {
+            error,
+            status,
+            instances_info: InstancesInfo {
+                count: state.config.justlogs_instances.len(),
+                down: self.down,
+            },
+            request,
+            available: Available {
+                user: user_logs.count > 0,
+                channel: channel_logs.count > 0,
+            },
+            logged_data: LoggedData {
+                since: channel_list.last().cloned(),
+                days: channel_list.len(),
+                list: channel_list,
+            },
+            user_logs,
+            channel_logs,
+            opted_out: OptedOut {
+                count: self.opt_outs.len(),
+                instances: self.opt_outs,
+            },
+            last_updated: LastUpdated {
+                unix: last_updated_ms / 1000,
+                utc: util::to_utc_string(last_updated_ms),
+            },
+            elapsed: Elapsed::since(start),
+            channel_lists: self
+                .channel_ranked
+                .into_iter()
+                .map(|entry| entry.days)
+                .collect(),
+            user_lists: self
+                .user_ranked
+                .into_iter()
+                .map(|(_, months)| months)
+                .collect(),
+        }
+    }
+}
+
+/// The response for a request rejected before any lookup, in the same shape.
+pub fn rejected(state: &AppState, error: String) -> InstanceResult {
+    let request = RequestInfo {
+        channel: None,
+        user: None,
+        forced: false,
+    };
+    Fanout::default().into_result(
+        state,
+        Instant::now(),
+        request,
+        Err((StatusCode::NOT_FOUND, error)),
+    )
 }

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use regex::Regex;
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
@@ -10,9 +10,7 @@ use tracing::{error, info, warn};
 use crate::logs::health::Permit;
 use crate::logs::{AvailableLogDate, Elapsed, instance::get_instance};
 use crate::state::AppState;
-use crate::util::TMI_SENT_REGEX;
-
-static NEWLINE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\r?\n").unwrap());
+use crate::util;
 
 const RECENT_MESSAGES_TIMEOUT: Duration = Duration::from_secs(5);
 const RUSTLOG_DAY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -54,7 +52,8 @@ pub struct RecentMessagesResponse {
     pub instance: Vec<String>,
     pub messages: Vec<String>,
     pub request: Value,
-    pub status: u16,
+    #[serde(serialize_with = "util::serialize_status")]
+    pub status: StatusCode,
     pub status_message: Option<String>,
 }
 
@@ -77,7 +76,7 @@ async fn fetch_messages(
     instance: &str,
     channel: &str,
     query: &str,
-) -> Option<(u16, RmResponse)> {
+) -> Option<(StatusCode, RmResponse)> {
     let timeout = match state.health.permit(instance) {
         Permit::Fetch(timeout) => timeout.min(RECENT_MESSAGES_TIMEOUT),
         Permit::CachedOnly => return None,
@@ -100,11 +99,11 @@ async fn fetch_messages(
                 state.health.record_success(instance, started.elapsed());
             }
             let body = res.json::<RmResponse>().await.unwrap_or_default();
-            Some((status.as_u16(), body))
+            Some((status, body))
         }
         Err(err) => {
             state.health.record_failure(instance, &err.to_string());
-            Some((500, RmResponse::default()))
+            Some((StatusCode::INTERNAL_SERVER_ERROR, RmResponse::default()))
         }
     }
 }
@@ -134,24 +133,26 @@ fn dedup_key(line: &str) -> Option<(&str, &str)> {
     Some((sent, tag(line, "target-user-id").unwrap_or("")))
 }
 
-/// Tags backfilled lines the way Chatterino expects historical replay
-/// messages to look. Port of the tail of `fetchRustlogs`.
-fn tag_historical(lines: Vec<String>) -> Vec<String> {
-    lines
-        .into_iter()
-        .map(|message| {
-            let mut message = message;
-            if let Some(caps) = TMI_SENT_REGEX.captures(&message) {
-                let timestamp: i64 = caps[1].parse().unwrap_or(0);
-                let old = format!("tmi-sent-ts={timestamp};");
-                let new = format!("tmi-sent-ts={timestamp};rm-received-ts={timestamp};");
-                message = message.replacen(&old, &new, 1);
-            }
-            let mut chars = message.chars();
-            chars.next();
-            format!("@historical=1;{}", chars.as_str())
-        })
-        .collect()
+/// Tags a backfilled line the way Chatterino expects historical replay
+/// messages to look: `historical=1` first, and an `rm-received-ts` beside the
+/// `tmi-sent-ts`. Port of the tail of `fetchRustlogs`.
+fn tag_historical(line: &str) -> String {
+    let Some((tags, rest)) = line.strip_prefix('@').and_then(|line| line.split_once(' ')) else {
+        return format!("@historical=1 {line}");
+    };
+    let mut tagged = String::with_capacity(line.len() + 48);
+    tagged.push_str("@historical=1");
+    for tag in tags.split(';') {
+        tagged.push(';');
+        tagged.push_str(tag);
+        if let Some(sent) = tag.strip_prefix("tmi-sent-ts=") {
+            tagged.push_str(";rm-received-ts=");
+            tagged.push_str(sent);
+        }
+    }
+    tagged.push(' ');
+    tagged.push_str(rest);
+    tagged
 }
 
 /// Union of the rustlog lines and the recent-messages ones, ordered by
@@ -219,11 +220,12 @@ async fn fetch_rustlog_day(
         .text()
         .await?;
 
-    let mut lines: Vec<String> = NEWLINE_REGEX.split(&body).map(str::to_string).collect();
-    lines.pop();
-    lines.reverse();
-
-    Ok(tag_historical(lines))
+    Ok(body
+        .lines()
+        .rev()
+        .filter(|line| !line.is_empty())
+        .map(tag_historical)
+        .collect())
 }
 
 /// Fetches the newest `limit` lines from one instance, walking up to
@@ -270,7 +272,8 @@ async fn backfill(
     channel: &str,
     limit: usize,
 ) -> Option<(String, Vec<String>)> {
-    let logs = get_instance(state, channel, None, false, false, None).await;
+    let channel_ref = util::parse_name(channel)?;
+    let logs = get_instance(state, &channel_ref, None, false, false).await;
     let channel_id = logs.request.channel.as_ref().map_or("", |c| c.id.as_str());
 
     let mut instances = logs.channel_logs.instances;
@@ -286,7 +289,7 @@ async fn backfill(
         if failures == MAX_RETRIES {
             break;
         }
-        let host = link.replace("https://", "");
+        let host = link.strip_prefix("https://").unwrap_or(&link);
         let days = &logs.logged_data.list;
         match fetch_backfill(state, &link, channel_id, days, limit).await {
             Ok(lines) => {
@@ -304,8 +307,7 @@ async fn backfill(
     }
 
     error!(
-        "[RecentMessages] Channel: {channel} | Failed to fetch logs after {} retries",
-        failures + 1
+        "[RecentMessages] Channel: {channel} | Failed to fetch logs from {failures} instance(s)"
     );
     None
 }
@@ -315,7 +317,7 @@ struct RecentFetch {
     status_message: Option<String>,
     error_code: Option<String>,
     error: Option<String>,
-    status: u16,
+    status: StatusCode,
     instance: String,
 }
 
@@ -326,7 +328,7 @@ async fn fetch_recent(state: &AppState, channel: &str, raw_query: &str) -> Recen
     let mut status_message: Option<String> = None;
     let mut error_code: Option<String> = None;
     let mut error: Option<String> = None;
-    let mut status: u16 = 500;
+    let mut status = StatusCode::INTERNAL_SERVER_ERROR;
     let mut rm_instance = String::new();
 
     for entry in state.config.recentmessages_instances.keys() {
@@ -347,11 +349,12 @@ async fn fetch_recent(state: &AppState, channel: &str, raw_query: &str) -> Recen
             .filter(|m| !m.contains(":tmi.twitch.tv ROOMSTATE #"))
             .collect();
 
-        if status_code == 200 && !filtered.is_empty() {
+        if status_code == StatusCode::OK && !filtered.is_empty() {
             error_code = body.error_code;
             error = body.error;
             info!(
-                "[{entry}] Channel: {channel} | {status_code} - {} messages",
+                "[{entry}] Channel: {channel} | {} - {} messages",
+                status_code.as_u16(),
                 filtered.len()
             );
             messages = filtered;
@@ -367,7 +370,8 @@ async fn fetch_recent(state: &AppState, channel: &str, raw_query: &str) -> Recen
                 .unwrap_or_else(|| "Internal Server Error".to_string()),
         );
         error!(
-            "[{entry}] Channel: {channel} | {status_code} - {}",
+            "[{entry}] Channel: {channel} | {} - {}",
+            status_code.as_u16(),
             error.as_deref().unwrap_or("")
         );
     }
@@ -389,6 +393,7 @@ pub async fn get_recent_messages(
     state: &Arc<AppState>,
     channel: &str,
     query: &HashMap<String, String>,
+    raw_query: &str,
 ) -> RecentMessagesResponse {
     let start = Instant::now();
 
@@ -400,8 +405,6 @@ pub async fn get_recent_messages(
         .min(MAX_LIMIT);
     let rm_only = query.get("rm_only").map(String::as_str) == Some("true");
 
-    let raw_query = serde_urlencoded::to_string(query).unwrap_or_default();
-
     let logs = async {
         if rm_only {
             None
@@ -409,7 +412,7 @@ pub async fn get_recent_messages(
             backfill(state, channel, limit).await
         }
     };
-    let recent = fetch_recent(state, channel, &raw_query);
+    let recent = fetch_recent(state, channel, raw_query);
     tokio::pin!(logs, recent);
 
     let mut early = None;
@@ -467,7 +470,7 @@ pub async fn get_recent_messages(
         instance.push(link);
         error_code = None;
         error = None;
-        status = 200;
+        status = StatusCode::OK;
     }
 
     let mut request = json!({ "channel": channel, "limit": limit });
@@ -486,7 +489,8 @@ pub async fn get_recent_messages(
     }
 
     info!(
-        "[RecentMessages] Channel: {channel} | {status} - [{}/{limit}] | {instance:?} | {:.2}ms",
+        "[RecentMessages] Channel: {channel} | {} - [{}/{limit}] | {instance:?} | {:.2}ms",
+        status.as_u16(),
         messages.len(),
         start.elapsed().as_secs_f64() * 1000.0
     );

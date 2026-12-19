@@ -17,8 +17,6 @@ use crate::util::{self, CHANNEL_LINK_REGEX, USER_LINK_REGEX};
 /// query can't fan out to the whole ranking.
 const MAX_ATTEMPTS: usize = 3;
 
-static ID_STYLE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"id[/=][0-9]+").unwrap());
-
 /// A log request for a specific day (`/channel/{c}/{y}/{m}/{d}`) or month
 /// (`/channel/{c}/user/{u}/{y}/{m}`), in either the name or id form.
 static DATED_PATH_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -91,13 +89,16 @@ fn candidate_instances(
 }
 
 /// Port of `extractValue`: pulls a channel/user token out of the raw mirror
-/// URL, prefixing it with `id:` whenever the URL uses id-style references
-/// anywhere (matching the original's URL-wide, not match-scoped, check).
+/// URL, prefixing it with `id:` when that reference is id-style
+/// (`channelid/123`). The original tests the whole URL for `id/<digits>`, so
+/// a login ending in "id" followed by `/2026` turned every reference into a
+/// bogus `id:<login>`; it only got away with it because its Twitch lookup
+/// strips a non-numeric `id:` back off, which this port's validation does not.
 pub fn extract_value(raw_url: &str, regex: &Regex) -> Option<String> {
     let formatted = util::format_username(raw_url);
     let captures = regex.captures(&formatted)?;
-    let value = captures.get(2)?.as_str().to_string();
-    if ID_STYLE_REGEX.is_match(&formatted) {
+    let value = captures.name("value")?.as_str().to_string();
+    if captures.name("id").is_some() && value.bytes().all(|b| b.is_ascii_digit()) {
         Some(format!("id:{value}"))
     } else {
         Some(value)
@@ -268,7 +269,7 @@ pub async fn mirror_request(
         Platform::Twitch => {
             let mut request_url = CHANNEL_LINK_REGEX
                 .replace(raw_url, |caps: &regex::Captures| {
-                    format!("channelid{}{channel_id}", &caps[1])
+                    format!("{}channelid{}{channel_id}", &caps["start"], &caps["sep"])
                 })
                 .into_owned();
 
@@ -278,7 +279,7 @@ pub async fn mirror_request(
                 let user_id = user_info.id.clone();
                 request_url = USER_LINK_REGEX
                     .replace(&request_url, |caps: &regex::Captures| {
-                        format!("userid{}{user_id}", &caps[1])
+                        format!("{}userid{}{user_id}", &caps["start"], &caps["sep"])
                     })
                     .into_owned();
             }
